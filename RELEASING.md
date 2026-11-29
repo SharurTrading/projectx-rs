@@ -39,10 +39,15 @@ the last release (start from the re-exports in `src/lib.rs`):
 A provider contract change can still force callers to update operational
 behaviour (for example around ambiguous money-moving outcomes) even when the
 SemVer bump is minor or patch; call that out in the changelog rather than
-hiding it behind the number. The minimum supported Rust version is pinned in
-both `rust-version` in `Cargo.toml` and `rust-toolchain.toml` (currently
-1.95.0); raising it is at least a minor release and must be recorded in the
-changelog.
+hiding it behind the number.
+
+The minimum supported Rust version is the `rust-version` in `Cargo.toml`,
+stated in `README.md` and in this guide (currently 1.95.0). Raising it is at
+least a minor release and must be recorded in the changelog; every statement
+of it moves together, including the hand check in step 6. `rust-toolchain.toml`
+is the build toolchain for CI and development (currently 1.100.1); it may lead
+the minimum supported version without raising it. No CI job builds with the
+minimum supported version, so release preparation checks it by hand.
 
 Before the release PR, confirm the pre-merge items from `AGENTS.md`:
 
@@ -80,7 +85,8 @@ Before the release PR, confirm the pre-merge items from `AGENTS.md`:
    - Major releases only: update the installation major in
      `cargo add projectx-client@N` and `projectx-client = "N"`, and the
      "Version N follows Semantic Versioning" paragraph.
-   - If the MSRV changed, update "The minimum supported Rust version is …".
+   - If the MSRV changed, update `rust-version` in `Cargo.toml`, "The minimum supported Rust
+     version is …" in `README.md`, and this guide's statement and gate check.
 5. Require a clean working tree before package/publish validation so the
    inspected archive exactly matches a PR commit.
 6. Run the full gates (the same commands CI runs; `CONTRIBUTING.md` is the
@@ -102,6 +108,13 @@ Before the release PR, confirm the pre-merge items from `AGENTS.md`:
    cargo audit --file Cargo.lock --deny warnings
    gitleaks git --no-banner --redact --log-opts="--all" .
    cargo publish --dry-run --locked
+   ```
+
+   No CI job builds with the minimum supported version, so also check it by
+   hand; when that version is raised, move this line with it:
+
+   ```bash
+   cargo +1.95.0 check --all-targets --all-features --locked
    ```
 
    Release validation stays deterministic and credential-free
