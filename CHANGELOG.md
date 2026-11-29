@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT-0
 All notable changes will be documented here. This project follows Semantic Versioning after its
 first public release.
 
-## [Unreleased]
+## [9.0.0] - 2026-11-29
 
 ### Breaking changes
 
@@ -18,11 +18,50 @@ first public release.
   `jiff::civil::Date` now use jiff 1.0 types, so a caller that stays on jiff 0.2 has to move to
   jiff 1.0 to keep using them.
 
+### Added
+
+- `ClientBuilder::wall_clock` supplies the UTC clock the client reads for absolute HTTP
+  `Retry-After` dates; the default reads the system clock. The resulting delay keeps its
+  fractional part, and the cooldown it sets still runs on monotonic time
+  ([#144](https://github.com/SharurTrading/projectx-rs/pull/144)).
+
 ### Changed
 
-- Raise the supported `jiff` 1.x minimum to 1.0.3.
-- Allow callers to supply a UTC clock for absolute HTTP `Retry-After` dates.
-- Reject leap-second timestamps to preserve distinct provider event instants.
+- Raise the supported `jiff` minimum to 1.0.3. Provider timestamps such as an order revision
+  keep nanosecond precision ([#144](https://github.com/SharurTrading/projectx-rs/pull/144)).
+- Reject leap-second timestamps, so two distinct provider event instants cannot collapse into
+  one. A seconds field of `60` is now a `TimestampError` from `Timestamp::new`, where the Jiff
+  parser would clamp it to the previous second, and a decode failure in provider models
+  ([#144](https://github.com/SharurTrading/projectx-rs/pull/144)).
+- Update the locked `jiff` from 0.2.39 to 0.2.43 through
+  [#135](https://github.com/SharurTrading/projectx-rs/pull/135), ahead of the move to jiff 1.0
+  above.
+- Update `url` from 2.5.8 to 2.5.9, moving `form_urlencoded` to 1.2.3 with it, and raise the
+  manifest floor so consumers cannot resolve the affected release through this crate. This
+  closes out [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html), a
+  stack overflow in `Url::origin()` on nested `blob:` URLs
+  ([#142](https://github.com/SharurTrading/projectx-rs/pull/142), closing
+  [#141](https://github.com/SharurTrading/projectx-rs/issues/141)). `Url::origin()` is not
+  called anywhere in this client's dependency graph — not by this crate, and not by its other
+  two `url` users, `reqwest` and `tower-http` — so the client as built was not affected. The
+  advisory gate reads the lockfile regardless.
+- Update the locked `rand` from 0.10.3 to 0.10.4 through
+  [#139](https://github.com/SharurTrading/projectx-rs/pull/139).
+- Build with Rust 1.100.1: `rust-toolchain.toml` moves from 1.95.0 to 1.100.0 through
+  [#137](https://github.com/SharurTrading/projectx-rs/pull/137) and on to 1.100.1 through
+  [#145](https://github.com/SharurTrading/projectx-rs/pull/145). The minimum supported Rust
+  version remains 1.95.0. #137 also renames `fetch_update` to `try_update` in the real-time
+  lifecycle and drops the redundant `package.homepage` manifest field.
+- Refresh the `taiki-e/install-action` CI action pin from v2.90.1 to v2.90.3 through
+  [#134](https://github.com/SharurTrading/projectx-rs/pull/134) and on to v2.90.6 through
+  [#138](https://github.com/SharurTrading/projectx-rs/pull/138).
+- Correct the `MarketDepth` size fields' documentation. On a bid, ask or best-price row
+  `volume` is the level's resting size after the update, where zero means the level is gone,
+  and `current_volume` is zero on every such row; on a trade row `volume` is the session's
+  traded volume at that price and `current_volume` the size of the print. The behaviour guide
+  also records the opening book frame and the undocumented `epoch` and `seq` on live depth
+  rows, which `MarketDepth` does not carry. Documentation only
+  ([#136](https://github.com/SharurTrading/projectx-rs/pull/136)).
 
 ## [8.1.0] - 2026-11-14
 
@@ -551,6 +590,7 @@ frames still report loss on either hub. No live-provider completeness guarantee 
   doctests, package verification, locked dependency policy, and full-history secret scanning; pin
   every third-party GitHub Action to an immutable commit.
 
+[9.0.0]: https://github.com/SharurTrading/projectx-rs/compare/v8.1.0...v9.0.0
 [8.1.0]: https://github.com/SharurTrading/projectx-rs/compare/v8.0.0...v8.1.0
 [8.0.0]: https://github.com/SharurTrading/projectx-rs/compare/v7.0.2...v8.0.0
 [7.0.2]: https://github.com/SharurTrading/projectx-rs/compare/v7.0.1...v7.0.2
