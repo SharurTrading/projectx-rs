@@ -233,8 +233,19 @@ impl Client {
 
     /// Creates a real-time client sharing this client's rotating bearer token.
     ///
-    /// The returned hub snapshots the current token immediately before every
-    /// initial connection and reconnect. Call [`Self::authenticate`] first.
+    /// Each call creates an independently owned client for exactly `hub`:
+    /// constructing or connecting one hub never opens the other, so the
+    /// market hub is optional. An application that does not need live
+    /// market data can connect only [`Hub::User`] and still monitor
+    /// accounts and execute over the user hub and REST without occupying
+    /// the single API market-data stream.
+    ///
+    /// Hub clients created from this client or its clones share one
+    /// session: the returned hub snapshots the current token immediately
+    /// before every initial connection and reconnect, and a provider
+    /// revocation fences that provider session for every hub sharing it
+    /// until [`Self::authenticate`] installs a new session. Call
+    /// [`Self::authenticate`] first.
     #[must_use]
     pub fn realtime(&self, hub: Hub) -> RealtimeClient {
         RealtimeClient::new(

@@ -22,7 +22,10 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Endpoints, token::TokenStore};
+use crate::{
+    Endpoints,
+    token::{TokenSession, TokenStore},
+};
 
 use super::config::RealtimeConfig;
 use super::error::RealtimeError;
@@ -31,7 +34,9 @@ use super::event_flow::{
     EventEnvelope, EventFlow, PublishOutcome, RealtimeEventReceiver, RealtimeGeneration,
 };
 use super::invocation::{
-    SIGNALR_TERMINATOR, SignalRFrame, SignalRInvocation, completion, encode_invocation,
+    CompletionOutcome, MARKET_DATA_REPLACED_TARGET, MARKET_DATA_SESSION_REPLACED_CODE,
+    MARKET_SUBSCRIBE_TARGETS, SESSION_REVOKED_TARGET, SIGNALR_TERMINATOR, SignalRFrame,
+    SignalRInvocation, completion, encode_invocation,
 };
 use super::socket::{
     join_socket_tasks, negotiate_handshake, run_reader, run_writer, send_queued, upgrade_websocket,
@@ -43,7 +48,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 
-pub(super) type PendingInvocation = oneshot::Sender<Result<(), ()>>;
+pub(super) type PendingInvocation = oneshot::Sender<CompletionOutcome>;
 
 pub(super) struct PendingEntry {
     pub(super) generation: u64,
@@ -60,6 +65,10 @@ pub(super) struct RealtimeInner {
     pub(super) config: RealtimeConfig,
     pub(super) lifecycle: ParkingMutex<Lifecycle>,
     pub(super) lifecycle_changed: Notify,
+    // The token session recorded when the latest generation was
+    // installed, keyed by that generation. A revocation notice fences
+    // from this record even if teardown has already begun.
+    pub(super) generation_token_session: ParkingMutex<Option<(u64, TokenSession)>>,
     pub(super) generation: AtomicU64,
     pub(super) reconnect_enabled: AtomicBool,
     pub(super) owner_cancel: CancellationToken,
@@ -102,6 +111,9 @@ impl Lifecycle {
 pub(super) struct Session {
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) generation: u64,
+    // The provider session whose bearer opened this socket. A
+    // revocation notice fences this session, never a later login.
+    pub(super) lineage: TokenSession,
     pub(super) writer: mpsc::Sender<Message>,
     pub(super) cancellation: CancellationToken,
     // Waiters retain this generation's outcome across replacement sessions.
@@ -168,6 +180,24 @@ pub(super) enum ProcessOutcome {
     Close,
 }
 
+/// A provider session notice recognized by invocation target alone. The
+/// provider publishes neither notice's argument shape, so classification
+/// must never depend on decoding their arguments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionNotice {
+    MarketDataReplaced,
+    SessionRevoked,
+}
+
+impl SessionNotice {
+    const fn event(self) -> RealtimeEvent {
+        match self {
+            Self::MarketDataReplaced => RealtimeEvent::MarketDataReplaced,
+            Self::SessionRevoked => RealtimeEvent::SessionRevoked,
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancellation.cancel();
@@ -223,8 +253,17 @@ impl RealtimeInner {
         self: &Arc<Self>,
         reconnecting: bool,
     ) -> Result<(), RealtimeError> {
+        // Refuse a fenced session before claiming a generation, so
+        // background recovery makes no attempt — and burns no
+        // generation — with a token the provider has revoked. Absence
+        // of a token keeps its existing MissingAuthToken path below.
+        if let Some(snapshot) = self.token.versioned_snapshot()
+            && self.token.realtime_session_revoked(snapshot.session())
+        {
+            return Err(RealtimeError::SessionRevoked);
+        }
         let mut claim = self.begin_connect(reconnecting)?;
-        let url = self.connection_url()?;
+        let (url, lineage) = self.connection_url()?;
         let mut stream = tokio::select! {
             () = claim.cancellation.cancelled() => {
                 return Err(RealtimeError::ConnectionCancelled);
@@ -282,6 +321,7 @@ impl RealtimeInner {
                 Session {
                     runtime: tokio::runtime::Handle::current(),
                     generation: claim.generation,
+                    lineage,
                     writer,
                     cancellation,
                     close_failed: Arc::new(AtomicBool::new(false)),
@@ -320,7 +360,9 @@ impl RealtimeInner {
         self.event_flow.start_generation(generation)?;
         // Validate installation before spawning either socket task. The lifecycle
         // guard fences cancellation until both handles have an installed owner.
-        *lifecycle = Lifecycle::Connected(create_session());
+        let session = create_session();
+        *self.generation_token_session.lock() = Some((generation, session.lineage));
+        *lifecycle = Lifecycle::Connected(session);
         let published = self.publish(generation, event);
         drop(lifecycle);
         self.lifecycle_changed.notify_waiters();
@@ -593,25 +635,33 @@ impl RealtimeInner {
             && let Err(error) = self.connect_once(true).await
             && !matches!(
                 error,
-                RealtimeError::ConnectionCancelled | RealtimeError::AlreadyConnected
+                RealtimeError::ConnectionCancelled
+                    | RealtimeError::AlreadyConnected
+                    // Recovery stays armed but silent until the caller
+                    // reauthenticates; the SessionRevoked event already
+                    // reported the boundary once.
+                    | RealtimeError::SessionRevoked
             )
         {
             tracing::warn!(%error, hub = ?self.hub, "ProjectX real-time reconnect failed");
         }
     }
 
-    fn connection_url(&self) -> Result<url::Url, RealtimeError> {
+    fn connection_url(&self) -> Result<(url::Url, TokenSession), RealtimeError> {
         let token = self
             .token
             .versioned_snapshot()
             .ok_or(RealtimeError::MissingAuthToken)?;
+        if self.token.realtime_session_revoked(token.session()) {
+            return Err(RealtimeError::SessionRevoked);
+        }
         let mut url = self
             .endpoints
             .hub_url(self.hub.path())
             .map_err(RealtimeError::Endpoint)?;
         url.query_pairs_mut()
             .append_pair("access_token", token.expose());
-        Ok(url)
+        Ok((url, token.session()))
     }
 
     pub(super) async fn send_invocation(
@@ -638,8 +688,17 @@ impl RealtimeInner {
         send_queued(&writer, message)?;
 
         match tokio::time::timeout(self.config.invocation_timeout, reply_rx).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(()))) => Err(RealtimeError::InvocationRejected { target }),
+            Ok(Ok(CompletionOutcome::Rejected)) => {
+                Err(RealtimeError::InvocationRejected { target })
+            }
+            Ok(Ok(CompletionOutcome::NumericResult(code)))
+                if code == MARKET_DATA_SESSION_REPLACED_CODE
+                    && self.hub == Hub::Market
+                    && MARKET_SUBSCRIBE_TARGETS.contains(&target.as_str()) =>
+            {
+                Err(RealtimeError::MarketDataSessionReplaced { target })
+            }
+            Ok(Ok(CompletionOutcome::Succeeded | CompletionOutcome::NumericResult(_))) => Ok(()),
             Ok(Err(_)) => Err(RealtimeError::InvocationSessionEnded { target }),
             Err(_) => Err(RealtimeError::InvocationTimedOut { target }),
         }
@@ -742,9 +801,21 @@ impl RealtimeInner {
             serde_json::from_str(frame).map_err(RealtimeError::Decode)?;
         match header.message_type()? {
             1 => {
-                let invocation = SignalRInvocation::from_frame(&header)?.ok_or(
-                    RealtimeError::Protocol("type-1 frame was not an invocation"),
-                )?;
+                let target = header.target()?;
+                if let Some(notice) = self.classify_session_notice(target.as_deref()) {
+                    // A notice from a stale generation ends that reader
+                    // without publishing or fencing anything.
+                    if self.publish(generation, notice.event())? == PublishOutcome::Published
+                        && notice == SessionNotice::SessionRevoked
+                    {
+                        self.fence_revoked_generation(generation);
+                    }
+                    return Ok(ProcessOutcome::Close);
+                }
+                let invocation = SignalRInvocation::from_frame_with_target(&header, target)?
+                    .ok_or(RealtimeError::Protocol(
+                        "type-1 frame was not an invocation",
+                    ))?;
                 if self.publish(generation, RealtimeEvent::Invocation(invocation))?
                     == PublishOutcome::StaleGeneration
                 {
@@ -753,7 +824,7 @@ impl RealtimeInner {
             }
             3 => {
                 let value: Value = serde_json::from_str(frame).map_err(RealtimeError::Decode)?;
-                let (invocation_id, result) = completion(&value)?;
+                let (invocation_id, outcome) = completion(&value)?;
                 let reply = {
                     let mut pending = self.pending.lock();
                     if pending
@@ -766,7 +837,7 @@ impl RealtimeInner {
                     }
                 };
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    let _ = reply.send(outcome);
                 }
             }
             6 => {}
@@ -793,6 +864,32 @@ impl RealtimeInner {
             }
         }
         Ok(ProcessOutcome::Continue)
+    }
+
+    // Replacement is documented only for the Market Hub connection; the
+    // same target on the user hub keeps the generic invocation path.
+    // Revocation is documented for the session, on either hub.
+    fn classify_session_notice(&self, target: Option<&str>) -> Option<SessionNotice> {
+        match target {
+            Some(SESSION_REVOKED_TARGET) => Some(SessionNotice::SessionRevoked),
+            Some(MARKET_DATA_REPLACED_TARGET) if self.hub == Hub::Market => {
+                Some(SessionNotice::MarketDataReplaced)
+            }
+            _ => None,
+        }
+    }
+
+    // Fences exactly the provider session recorded for `generation`
+    // when it was installed, regardless of how far teardown has since
+    // progressed. Publication already proved this generation is the
+    // installed one, so its record is the latest.
+    fn fence_revoked_generation(&self, generation: u64) {
+        let recorded = *self.generation_token_session.lock();
+        if let Some((recorded_generation, token_session)) = recorded
+            && recorded_generation == generation
+        {
+            self.token.mark_realtime_session_revoked(token_session);
+        }
     }
 
     pub(super) fn ensure_event_receiver(&self) -> Result<(), RealtimeError> {

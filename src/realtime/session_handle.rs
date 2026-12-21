@@ -10,6 +10,10 @@ use crate::{AccountId, ContractId};
 use super::error::RealtimeError;
 use super::event::Hub;
 use super::event_flow::RealtimeGeneration;
+use super::invocation::{
+    SUBSCRIBE_CONTRACT_DEPTH_TARGET, SUBSCRIBE_CONTRACT_QUOTES_TARGET,
+    SUBSCRIBE_CONTRACT_TRADES_TARGET,
+};
 use super::lifecycle::RealtimeInner;
 
 /// Subscription and invocation admission bound to one exact ready socket.
@@ -47,13 +51,15 @@ impl RealtimeSession {
     ///
     /// # Errors
     ///
-    /// Returns a real-time invocation error.
+    /// Returns a real-time invocation error, including
+    /// [`RealtimeError::MarketDataSessionReplaced`] when another API-key
+    /// session holds the market-data stream.
     pub async fn subscribe_contract_trades(
         &self,
         contract: &ContractId,
     ) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::Market)?;
-        self.contract_invocation("SubscribeContractTrades", contract)
+        self.contract_invocation(SUBSCRIBE_CONTRACT_TRADES_TARGET, contract)
             .await
     }
 
@@ -75,13 +81,15 @@ impl RealtimeSession {
     ///
     /// # Errors
     ///
-    /// Returns a real-time invocation error.
+    /// Returns a real-time invocation error, including
+    /// [`RealtimeError::MarketDataSessionReplaced`] when another API-key
+    /// session holds the market-data stream.
     pub async fn subscribe_contract_quotes(
         &self,
         contract: &ContractId,
     ) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::Market)?;
-        self.contract_invocation("SubscribeContractQuotes", contract)
+        self.contract_invocation(SUBSCRIBE_CONTRACT_QUOTES_TARGET, contract)
             .await
     }
 
@@ -103,13 +111,15 @@ impl RealtimeSession {
     ///
     /// # Errors
     ///
-    /// Returns a real-time invocation error.
+    /// Returns a real-time invocation error, including
+    /// [`RealtimeError::MarketDataSessionReplaced`] when another API-key
+    /// session holds the market-data stream.
     pub async fn subscribe_contract_depth(
         &self,
         contract: &ContractId,
     ) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::Market)?;
-        self.contract_invocation("SubscribeContractMarketDepth", contract)
+        self.contract_invocation(SUBSCRIBE_CONTRACT_DEPTH_TARGET, contract)
             .await
     }
 

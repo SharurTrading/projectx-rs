@@ -43,6 +43,23 @@ pub enum RealtimeError {
     /// The WebSocket upgrade did not complete within its bounded deadline.
     #[error("real-time WebSocket upgrade timed out")]
     ConnectionTimedOut,
+    /// The provider refused the WebSocket upgrade with HTTP 429, its
+    /// documented response when the per-user Market Hub connection limit
+    /// is exceeded. Nothing was negotiated. Close connections that are no
+    /// longer needed before connecting again; while `connect` remains
+    /// requested after an established session, background recovery keeps
+    /// retrying and reports this error until an upgrade succeeds or the
+    /// caller disconnects. The provider publishes no `Retry-After`
+    /// contract for this response, so none is carried here.
+    #[error("provider refused the real-time WebSocket upgrade with HTTP 429 (connection limit)")]
+    ConnectionRateLimited,
+    /// The provider revoked the session behind the current token
+    /// (its `GatewayLogout` notice), so connecting with any token from
+    /// that session — validation rotations included — is refused
+    /// locally before any network I/O. Authenticate again through the
+    /// REST client, then connect.
+    #[error("the provider revoked this session; authenticate again before reconnecting")]
+    SessionRevoked,
     /// The client is not connected.
     #[error("real-time client is not connected")]
     NotConnected,
@@ -70,6 +87,27 @@ pub enum RealtimeError {
     /// A `SignalR` invocation was rejected by the provider.
     #[error("SignalR invocation `{target}` was rejected")]
     InvocationRejected {
+        /// Provider invocation target.
+        target: String,
+    },
+    /// A Market Hub contract-subscribe invocation returned the provider's
+    /// documented `MarketDataSessionReplaced = 4` code: another API-key
+    /// session holds the market-data stream and this session was not
+    /// subscribed. Nothing about the login, the user hub, or REST is
+    /// affected. Expect [`RealtimeEvent::MarketDataReplaced`](
+    /// crate::RealtimeEvent::MarketDataReplaced) on the market receiver;
+    /// disconnect the market client if this application must not take
+    /// the stream back. Like every invocation outcome, this result alone
+    /// never closes the socket.
+    ///
+    /// The provider does not publish the code's wire container; this
+    /// error is produced for exactly a numeric completion result of `4`
+    /// on a Market Hub contract-subscribe target, and no other shape.
+    #[error(
+        "SignalR invocation `{target}` returned MarketDataSessionReplaced (4); \
+         this market-data session was replaced"
+    )]
+    MarketDataSessionReplaced {
         /// Provider invocation target.
         target: String,
     },

@@ -53,6 +53,7 @@ impl RealtimeClient {
                 config,
                 lifecycle: ParkingMutex::new(Lifecycle::Disconnected),
                 lifecycle_changed: Notify::new(),
+                generation_token_session: ParkingMutex::new(None),
                 generation: AtomicU64::new(0),
                 reconnect_enabled: AtomicBool::new(false),
                 owner_cancel: CancellationToken::new(),

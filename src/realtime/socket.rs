@@ -94,6 +94,11 @@ pub(super) fn validate_websocket_upgrade(
     headers: &header::HeaderMap,
     expected_accept: &str,
 ) -> Result<(), RealtimeError> {
+    // The provider's documented connection-limit refusal stays
+    // distinguishable from an untrusted upgrade response.
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(RealtimeError::ConnectionRateLimited);
+    }
     let mut accept_values = headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
     let accept_matches = accept_values
         .next()

@@ -27,6 +27,7 @@ use super::lifecycle::{
     CLOSE_TIMEOUT, ConnectClaim, DisconnectAction, Lifecycle, ProcessOutcome, RealtimeInner,
     Session,
 };
+use crate::token::TokenSession;
 
 fn fixture_realtime() -> RealtimeClient {
     let credentials = crate::Credentials::new("user", "key")
@@ -42,6 +43,7 @@ fn install_connected_generation(inner: &Arc<RealtimeInner>, generation: u64) {
     let session = Session {
         runtime: tokio::runtime::Handle::current(),
         generation,
+        lineage: TokenSession::new(u128::from(generation)),
         writer,
         cancellation: CancellationToken::new(),
         close_failed: Arc::new(AtomicBool::new(false)),
@@ -65,6 +67,7 @@ fn install_paused_connected_generation(
     let session = Session {
         runtime: tokio::runtime::Handle::current(),
         generation,
+        lineage: TokenSession::new(u128::from(generation)),
         writer,
         cancellation: CancellationToken::new(),
         close_failed: Arc::new(AtomicBool::new(false)),
@@ -243,6 +246,7 @@ async fn ended_boundary_waits_for_both_socket_producers_to_drop() {
     let session = Session {
         runtime: tokio::runtime::Handle::current(),
         generation: 1,
+        lineage: TokenSession::new(1),
         writer,
         cancellation: cancel,
         close_failed: Arc::new(AtomicBool::new(false)),
@@ -420,6 +424,195 @@ async fn disabled_reconnect_does_not_spawn_a_watchdog() {
     realtime.inner.start_watchdog();
 
     assert!(realtime.inner.watchdog_task.lock().is_none());
+}
+
+fn fixture_realtime_for_hub(hub: Hub) -> RealtimeClient {
+    let credentials = crate::Credentials::new("user", "key")
+        .unwrap_or_else(|error| panic!("fixture credentials must be valid: {error}"));
+    let client = crate::Client::builder(credentials)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    client.realtime(hub)
+}
+
+#[tokio::test]
+async fn market_replacement_notice_is_typed_and_ends_its_generation() {
+    // The provider does not publish the notice argument shape, so every
+    // representable argument list must classify by target alone.
+    for arguments in ["[]", "[\"replaced\"]", "[{\"reason\":\"fixture\"}]", ""] {
+        let realtime = fixture_realtime_for_hub(Hub::Market);
+        let mut events = realtime
+            .take_event_receiver()
+            .unwrap_or_else(|| panic!("event receiver must be available"));
+        install_connected_generation(&realtime.inner, 1);
+        let arguments_field = if arguments.is_empty() {
+            String::new()
+        } else {
+            format!(",\"arguments\":{arguments}")
+        };
+        let batch = format!(
+            "{{\"type\":1,\"target\":\"GatewayTrade\",\"arguments\":[\"CON.F.US.MNQ.M26\",{{\"price\":1.25}}]}}\u{001e}{{\"type\":1,\"target\":\"GatewayMarketDataReplaced\"{arguments_field}}}\u{001e}"
+        );
+        assert_eq!(
+            realtime
+                .inner
+                .process_text(1, &batch)
+                .await
+                .unwrap_or_else(|error| panic!("replacement batch must process: {error}")),
+            ProcessOutcome::Close,
+            "arguments {arguments:?} must end the replaced generation"
+        );
+        let first = events
+            .recv()
+            .await
+            .unwrap_or_else(|| panic!("the leading quote must be retained"));
+        assert!(
+            matches!(first, RealtimeEvent::Invocation(_)),
+            "records before the notice keep their place, got {first:?}"
+        );
+        assert_eq!(events.recv().await, Some(RealtimeEvent::MarketDataReplaced));
+        assert!(matches!(
+            events.events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn session_revocation_notice_is_typed_on_both_hubs() {
+    for hub in [Hub::User, Hub::Market] {
+        let realtime = fixture_realtime_for_hub(hub);
+        let mut events = realtime
+            .take_event_receiver()
+            .unwrap_or_else(|| panic!("event receiver must be available"));
+        install_connected_generation(&realtime.inner, 1);
+        assert_eq!(
+            realtime
+                .inner
+                .process_text(
+                    1,
+                    "{\"type\":1,\"target\":\"GatewayLogout\",\"arguments\":[\"Multiple sessions detected (synthetic)\"]}\u{001e}",
+                )
+                .await
+                .unwrap_or_else(|error| panic!("revocation notice must process: {error}")),
+            ProcessOutcome::Close,
+            "{hub:?} revocation must end its generation"
+        );
+        // Exactly the typed notice: in particular the user hub must not
+        // turn a revocation into a malformed-record gap.
+        assert_eq!(events.recv().await, Some(RealtimeEvent::SessionRevoked));
+        assert!(matches!(
+            events.events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn replacement_notice_on_the_user_hub_is_not_reclassified() {
+    let realtime = fixture_realtime_for_hub(Hub::User);
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available"));
+    install_connected_generation(&realtime.inner, 1);
+    assert_eq!(
+        realtime
+            .inner
+            .process_text(
+                1,
+                "{\"type\":1,\"target\":\"GatewayMarketDataReplaced\",\"arguments\":[\"notice\"]}\u{001e}",
+            )
+            .await
+            .unwrap_or_else(|error| panic!("user-hub record must process: {error}")),
+        ProcessOutcome::Continue
+    );
+    let event = events
+        .recv()
+        .await
+        .unwrap_or_else(|| panic!("the generic invocation must be retained"));
+    let RealtimeEvent::Invocation(invocation) = event else {
+        panic!("an undocumented user-hub locus stays a generic invocation, got {event:?}");
+    };
+    assert_eq!(invocation.target(), "GatewayMarketDataReplaced");
+}
+
+#[tokio::test]
+async fn subscribe_completion_code_four_reports_the_replaced_market_session() {
+    async fn complete_next_invocation(
+        realtime: &RealtimeClient,
+        writer_rx: &mut mpsc::Receiver<Message>,
+        generation: u64,
+        result: Option<serde_json::Value>,
+    ) -> String {
+        let Some(Message::Text(frame)) = writer_rx.recv().await else {
+            panic!("the invocation must reach the writer queue");
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(frame.trim_end_matches(SIGNALR_TERMINATOR))
+                .unwrap_or_else(|error| panic!("invocation frame must be JSON: {error}"));
+        let invocation_id = payload
+            .get("invocationId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("invocation must carry an id"))
+            .to_owned();
+        let target = payload
+            .get("target")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("invocation must carry a target"))
+            .to_owned();
+        let mut completion = json!({"type": 3, "invocationId": invocation_id});
+        if let Some(result) = result {
+            completion["result"] = result;
+        }
+        realtime
+            .inner
+            .process_record(generation, &completion.to_string())
+            .unwrap_or_else(|error| panic!("completion must process: {error}"));
+        target
+    }
+
+    let realtime = fixture_realtime_for_hub(Hub::Market);
+    let mut writer_rx = install_paused_connected_generation(&realtime.inner, 1);
+    let contract = ContractId::new("CON.F.US.MNQ.M26")
+        .unwrap_or_else(|error| panic!("fixture contract must be valid: {error}"));
+
+    let replaced_client = realtime.clone();
+    let replaced_contract = contract.clone();
+    let replaced = tokio::spawn(async move {
+        replaced_client
+            .subscribe_contract_quotes(&replaced_contract)
+            .await
+    });
+    assert_eq!(
+        complete_next_invocation(&realtime, &mut writer_rx, 1, Some(json!(4))).await,
+        "SubscribeContractQuotes"
+    );
+    assert!(matches!(
+        replaced
+            .await
+            .unwrap_or_else(|error| panic!("subscribe task must join: {error}")),
+        Err(RealtimeError::MarketDataSessionReplaced { ref target })
+            if target == "SubscribeContractQuotes"
+    ));
+
+    // A zero code and an unrecognized target keep the pre-existing
+    // success treatment; only the documented code is classified.
+    let accepted_client = realtime.clone();
+    let accepted =
+        tokio::spawn(async move { accepted_client.subscribe_contract_quotes(&contract).await });
+    complete_next_invocation(&realtime, &mut writer_rx, 1, Some(json!(0))).await;
+    accepted
+        .await
+        .unwrap_or_else(|error| panic!("subscribe task must join: {error}"))
+        .unwrap_or_else(|error| panic!("a zero completion code must succeed: {error}"));
+
+    let custom_client = realtime.clone();
+    let custom = tokio::spawn(async move { custom_client.invoke("CustomTarget", &[]).await });
+    complete_next_invocation(&realtime, &mut writer_rx, 1, Some(json!(4))).await;
+    custom
+        .await
+        .unwrap_or_else(|error| panic!("invoke task must join: {error}"))
+        .unwrap_or_else(|error| panic!("code 4 off a subscribe target must succeed: {error}"));
 }
 
 #[test]

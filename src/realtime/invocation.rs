@@ -13,6 +13,26 @@ use super::error::RealtimeError;
 
 pub(super) const SIGNALR_TERMINATOR: char = '\u{001e}';
 
+/// Provider notice sent to a Market Hub connection whose market-data
+/// stream another API-key session has taken over.
+pub(super) const MARKET_DATA_REPLACED_TARGET: &str = "GatewayMarketDataReplaced";
+/// Provider notice sent when the session behind the connection is revoked.
+pub(super) const SESSION_REVOKED_TARGET: &str = "GatewayLogout";
+/// The provider's published `MarketDataSessionReplaced` subscribe code.
+pub(super) const MARKET_DATA_SESSION_REPLACED_CODE: u64 = 4;
+/// Market Hub target subscribing to contract trades.
+pub(super) const SUBSCRIBE_CONTRACT_TRADES_TARGET: &str = "SubscribeContractTrades";
+/// Market Hub target subscribing to contract quotes.
+pub(super) const SUBSCRIBE_CONTRACT_QUOTES_TARGET: &str = "SubscribeContractQuotes";
+/// Market Hub target subscribing to contract market depth.
+pub(super) const SUBSCRIBE_CONTRACT_DEPTH_TARGET: &str = "SubscribeContractMarketDepth";
+/// Market Hub contract-subscribe targets the published code applies to.
+pub(super) const MARKET_SUBSCRIBE_TARGETS: [&str; 3] = [
+    SUBSCRIBE_CONTRACT_TRADES_TARGET,
+    SUBSCRIBE_CONTRACT_QUOTES_TARGET,
+    SUBSCRIBE_CONTRACT_DEPTH_TARGET,
+];
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OutboundInvocation<'a> {
@@ -41,6 +61,15 @@ impl SignalRFrame<'_> {
             .ok_or(RealtimeError::Protocol("message type is missing"))?;
         serde_json::from_str(raw.get())
             .map_err(|_| RealtimeError::Protocol("message type was not an unsigned integer"))
+    }
+
+    /// Decodes the invocation target without interpreting the arguments,
+    /// so provider notices with an unpublished argument shape can still
+    /// be recognized by name.
+    pub(super) fn target(&self) -> Result<Option<String>, RealtimeError> {
+        self.target
+            .map(|raw| serde_json::from_str(raw.get()).map_err(RealtimeError::Decode))
+            .transpose()
     }
 }
 
@@ -101,10 +130,17 @@ impl SignalRInvocation {
         if frame.message_type()? != 1 {
             return Ok(None);
         }
-        let target = frame
-            .target
-            .ok_or(RealtimeError::Protocol("invocation target is missing"))?;
-        let target = serde_json::from_str(target.get()).map_err(RealtimeError::Decode)?;
+        Self::from_frame_with_target(frame, frame.target()?)
+    }
+
+    /// Decodes a type-1 frame whose target the caller already decoded,
+    /// so the record hot path decodes the target exactly once. Callers
+    /// must pass the frame for a type-1 record.
+    pub(super) fn from_frame_with_target(
+        frame: &SignalRFrame<'_>,
+        target: Option<String>,
+    ) -> Result<Option<Self>, RealtimeError> {
+        let target = target.ok_or(RealtimeError::Protocol("invocation target is missing"))?;
         let arguments = frame
             .arguments
             .ok_or(RealtimeError::Protocol("invocation arguments are missing"))?;
@@ -229,7 +265,20 @@ pub(super) fn encode_invocation(
     Ok(Message::Text(text.into()))
 }
 
-pub(super) fn completion(value: &Value) -> Result<(&str, Result<(), ()>), RealtimeError> {
+/// How a type-3 completion frame settled its invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CompletionOutcome {
+    /// No error and no numeric result: the invocation succeeded.
+    Succeeded,
+    /// The provider sent a string `error`.
+    Rejected,
+    /// The provider returned an unsigned-integer `result` code. Only the
+    /// one documented code is interpreted, by the invocation's owner;
+    /// every other result shape keeps the succeeded treatment.
+    NumericResult(u64),
+}
+
+pub(super) fn completion(value: &Value) -> Result<(&str, CompletionOutcome), RealtimeError> {
     let object = value
         .as_object()
         .ok_or(RealtimeError::Protocol("completion was not an object"))?;
@@ -245,12 +294,15 @@ pub(super) fn completion(value: &Value) -> Result<(&str, Result<(), ()>), Realti
             "completion contained both error and result",
         ));
     }
-    let result = match object.get("error") {
-        Some(Value::String(_)) => Err(()),
+    let outcome = match object.get("error") {
+        Some(Value::String(_)) => CompletionOutcome::Rejected,
         Some(_) => {
             return Err(RealtimeError::Protocol("completion error was not a string"));
         }
-        None => Ok(()),
+        None => match object.get("result").and_then(Value::as_u64) {
+            Some(code) => CompletionOutcome::NumericResult(code),
+            None => CompletionOutcome::Succeeded,
+        },
     };
-    Ok((invocation_id, result))
+    Ok((invocation_id, outcome))
 }
