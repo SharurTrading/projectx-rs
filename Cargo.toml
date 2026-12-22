@@ -3,7 +3,7 @@
 
 [package]
 name = "projectx-client"
-version = "9.0.0"
+version = "10.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "An async, provider-native Rust client for the ProjectX Gateway API"
@@ -41,7 +41,7 @@ reqwest = { version = "0.13.4", default-features = false, features = ["http2", "
 rust_decimal = "1.42.1"
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_repr = "0.1.21"
 sha1 = { version = "0.11.0", default-features = false }
 thiserror = "2.0.19"
