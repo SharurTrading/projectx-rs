@@ -269,9 +269,71 @@ Do not blindly retry an uncertain mutation or infer that an uncertain subscripti
 SignalR control traffic remains internal. The client sends a type-6 keepalive after 15 seconds
 without an outbound frame and continues processing provider keepalives and invocation completions
 across malformed application records. A valid provider close ends the active generation;
-the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect
-or dropping the owner cancels recovery. WebSocket probes run every 15 seconds; an unanswered probe
+the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect,
+dropping the owner, or a market stream another session took over cancels recovery. WebSocket probes run every 15 seconds; an unanswered probe
 for 15 seconds ends that failed socket. Ordinary application-data silence has no deadline.
+
+### Optional market hub
+
+Each `Client::realtime(hub)` call creates an independently owned client for exactly that hub.
+Constructing or connecting one hub never opens the other, and no market connection is made
+implicitly. An application that does not need live market data can connect only `Hub::User`:
+account, order, position, and trade subscriptions, order execution, and REST reconciliation then
+work without occupying the single API market-data stream. The compiled
+[user-hub-only example](examples/user_hub_only.rs) shows this mode. A deterministic loopback test
+proves that an initial user-hub connection and its reconnect perform zero `/hubs/market` upgrades.
+Choosing whether to open the market hub is the consumer's profile decision — this crate has no
+profile switch of its own.
+
+### Market-stream replacement, session revocation, and the connection limit
+
+The provider's current real-time contract (checked 2026-12-21) distinguishes three situations
+that older behaviour conflated. A browser platform session and an API-key market-data stream may
+coexist. If a second API-key session for the same user connects to the market hub, the first
+stream is replaced: it receives `GatewayMarketDataReplaced`, stops receiving market data, and its
+subscribe calls return `MarketDataSessionReplaced = 4`, while the session stays signed in and the
+user hub keeps working. Actual session revocation is reported separately as `GatewayLogout`,
+after which the provider directs callers to stop reconnecting with that token and authenticate
+again. Market hub connections beyond the per-user limit are refused at upgrade with HTTP 429.
+
+This client surfaces each case distinctly:
+
+- `GatewayMarketDataReplaced` on the market hub becomes `RealtimeEvent::MarketDataReplaced`, in
+  source order, and ends only that market generation (`Disconnected` follows). It never implies
+  revoked authentication, never touches the token, and fabricates no evidence on the independent
+  user hub. It also ends that hub's Connect request: background recovery stays off, because
+  reopening the hub would displace the other session in turn and two recovering clients would
+  exchange the stream forever. Call `connect()` after `Disconnected` to take the stream back
+  deliberately. A Market Hub contract-subscribe completion with a numeric result of `4` returns
+  `RealtimeError::MarketDataSessionReplaced`; like every invocation outcome, it never closes the
+  socket by itself, but it ends the Connect request as the notice does.
+- `GatewayLogout` on either hub becomes `RealtimeEvent::SessionRevoked` and ends that generation.
+  Its `reason` carries the provider's own words when the notice's first argument is text.
+  The provider session that opened the generation is fenced: every hub client sharing it refuses
+  to connect or reconnect with any token from that session, validation rotations included
+  (`RealtimeError::SessionRevoked` before any network I/O), an invocation the revocation cut off
+  returns the same error instead of a generic ended socket, and background recovery stays silent
+  instead of retrying with the revoked session's tokens. The fence is admission state only — the
+  real-time layer never writes or clears the token, and the HTTP session remains the sole token
+  writer. Only a full `authenticate()` installs a new session and clears the fence, after which
+  reconnect proceeds normally. REST handling, including its 401 invalidation, is unchanged.
+- An HTTP 429 answer to the WebSocket upgrade returns `RealtimeError::ConnectionRateLimited`,
+  distinct from a generic transport failure. Close connections that are no longer needed before
+  retrying.
+
+One owner should authenticate again after a revocation: both hubs of the session report it.
+
+Subscribe calls answer with a number. Zero is accepted; every other result on a typed subscribe
+target returns `RealtimeError::SubscriptionRefused` with the provider's code, because nothing was
+subscribed and no rows will arrive. An unknown contract or account has answered `1` and an expired
+contract `2`.
+
+The provider does not publish these wire shapes. They were captured on a practice account on
+2026-12-22 and recorded in the [behaviour guide](docs/behaviour-guide.md), beside the documented
+contract and the older session observations it supersedes. Notices are still recognized by type-1
+invocation target alone, with any or no arguments, and no `Retry-After` value is claimed for the
+upgrade refusal, which has not been observed live
+([#156](https://github.com/SharurTrading/projectx-rs/issues/156)).
 
 ### Ordered transport gaps
 
@@ -372,7 +434,8 @@ busy validator admission separately from authentication loss.
 ## Real-time example
 
 The compiled [real-time example](examples/realtime.rs) demonstrates subscription replay and
-transport-gap recovery.
+transport-gap recovery, and the [user-hub-only example](examples/user_hub_only.rs) demonstrates
+running without the optional market hub.
 
 `take_event_receiver()` can be claimed once because events have a single ordered consumer. The
 receiver should be drained continuously; do not perform slow reconciliation inline in the receive

@@ -114,6 +114,13 @@ Documented: there are two SignalR hubs. The market hub carries quotes,
 trades and depth. The user hub carries account, order, position and trade
 rows for the accounts you subscribe.
 
+- Client: the hubs are independent, and the market hub is optional.
+  `Client::realtime(hub)` builds a client for exactly that hub; building
+  or connecting one never opens the other. Connect only the user hub and
+  accounts, orders, executions and REST all still work, without
+  occupying the one API market-data stream — useful when prices come
+  from elsewhere or the venue web platform is in use alongside.
+
 - Client: when a socket fails, the client reconnects about every five
   seconds for as long as you have asked it to stay connected.
 - Client: it keeps no subscriptions. After `RealtimeEvent::Reconnected`,
@@ -143,6 +150,82 @@ orders, positions and trades over REST before you trust the account again.
 
 ### When the venue ends your session
 
+Documented (provider real-time contract checked 2026-12-21): three
+situations that older records ran together are now stated separately.
+
+- A web-platform session and an API-key market-data stream may run at
+  the same time.
+- If a second API-key session for the same user connects to the market
+  hub, the first market connection receives `GatewayMarketDataReplaced`
+  and stops receiving market data, and its subscribe calls return
+  `MarketDataSessionReplaced = 4`. The session stays signed in and the
+  user hub keeps working. To resume, the venue says to open a new
+  market connection, subscribe again, and close the old one.
+- Open market connections per user are limited; upgrades beyond the
+  limit receive HTTP 429.
+- Actual session revocation is separate: the venue sends
+  `GatewayLogout` and closes the connection, and directs callers to
+  stop reconnecting with that token and authenticate again.
+
+Client: each documented signal reaches you as its own typed outcome,
+never as one of the others.
+
+- `GatewayMarketDataReplaced` on the market hub arrives as
+  `RealtimeEvent::MarketDataReplaced`, in stream order, and ends only
+  that market generation; `Disconnected` follows. Your login, your
+  user hub and your REST session are untouched: a replacement is not a
+  revocation and raises no user-hub gap. The client does not reconnect
+  that hub by itself, because doing so would take the stream back and
+  two recovering clients would swap it every few seconds. Call
+  `connect` again after `Disconnected` when you want the stream back.
+- A market subscribe answered with a numeric completion result of `4`
+  fails with `RealtimeError::MarketDataSessionReplaced` and subscribes
+  nothing. The socket stays open, because a single invocation outcome
+  never ends a generation, but the client will not reconnect the hub by
+  itself if that socket later drops.
+- A subscribe on either hub answered with any other nonzero result fails
+  with `RealtimeError::SubscriptionRefused` and the venue's code. Treat it
+  as "nothing will arrive": on the user hub it means missing fills.
+- `GatewayLogout` on either hub arrives as
+  `RealtimeEvent::SessionRevoked` and ends that generation. Its
+  `reason` is the venue's own text when the notice carries any. The client
+  then refuses to connect or reconnect any hub with a token from the
+  revoked session, validation rotations included
+  (`RealtimeError::SessionRevoked`, before any network traffic), and
+  background recovery stops retrying with it. Log in again and
+  recovery resumes under the new session. The client does not log in
+  for you, and the notice never edits the token itself: what the
+  venue still serves over REST is the venue's decision (below).
+- An HTTP 429 at WebSocket upgrade fails the connect with
+  `RealtimeError::ConnectionRateLimited`. Close market connections
+  you no longer use and connect again.
+
+Observed (practice account, 2026-12-22), since the venue publishes none
+of these shapes:
+
+- Subscribing takes the stream over, not connecting. A second session's
+  open market hub disturbed nothing for five seconds; its first
+  subscribe made the first session's hub receive
+  `{"type":1,"target":"GatewayMarketDataReplaced","arguments":[]}`.
+- The venue leaves the replaced socket open. No market rows follow, and
+  a subscribe on it completes with `"result":4`. The user hub and REST
+  validation of the replaced session kept working, and the second login
+  revoked nothing.
+- Subscribing again from the first session took the stream straight back.
+- A REST logout pushed `GatewayLogout` with one text argument, "You have
+  been signed out.", then a type-7 record and a normal close, to every
+  open hub of that login. The logged-out token still opened a user hub
+  seconds later, so a refused upgrade does not stand in for the notice.
+- A subscribe completes with `"result":0` when accepted, `1` for an
+  unknown contract or an account of another login, and `2` for an
+  expired contract. An unsubscribe completes with `"result":null`.
+
+Unverified: any `Retry-After` on the connection-limit 429, tracked in
+[#156](https://github.com/SharurTrading/projectx-rs/issues/156).
+
+Historical observations (recorded before the documented contract
+above; they describe those sessions, not current permission):
+
 - Observed: opening a second full session (REST and hubs) for the same user
   made the venue push `GatewayLogout` to the first session's user hub about
   two seconds later.
@@ -158,10 +241,16 @@ Reported (configured practice setup, 2026-10-29): only one active login is
 permitted. Frontend and SDK sessions must therefore be sequential. The older
 concurrency observations above record what happened in those sessions; they
 do not establish permission for this setup or general support for concurrent
-applications.
+applications. The documented contract above now states that a platform
+session and an API-key market stream may coexist; whether a given
+configured setup permits it remains that setup's rule.
 
-Our advice: treat the notice as final. Keep watching, allow only cancels
-and closes, and ask a person to reconnect.
+Our advice: on `SessionRevoked`, treat the session as ended. Allow only
+cancels and closes, and log in again before reconnecting a hub. Both hubs
+report the same revocation, so let one owner do that login. On
+`MarketDataReplaced`, decide who owns the market stream: connect the
+market client again to take it back, or leave it down — your user
+hub and execution are unaffected either way.
 
 ### Ambiguous outcomes
 
@@ -631,7 +720,12 @@ A short checklist from what we learned:
 13. If an order row has terms you cannot use (an unknown type, a leg with no
     price), keep its id so you can still cancel it. Keep the rest of the
     snapshot.
-14. Treat `GatewayLogout` as the end of the session.
+14. Treat `RealtimeEvent::SessionRevoked` (the venue's `GatewayLogout`)
+    as the end of the session: log in again before reconnecting, and do
+    not expect the client to retry with the revoked token.
+15. Treat `RealtimeEvent::MarketDataReplaced` as a market-stream
+    ownership decision, not a logout. The market client stays down until
+    you connect it again; the user hub and REST keep working regardless.
 
 ## Known gaps
 
@@ -650,6 +744,8 @@ These are limits of the venue or of our evidence, not promises.
 | A voided trade | Not seen |
 | Bracket legs on a partly filled parent | Not stated |
 | Bracket legs after another way of going flat | Not seen |
-| Service after `GatewayLogout` | Not stated |
+| Service after `GatewayLogout` | Revocation documented 2026-12-21; continued service not stated |
+| Notice payloads and subscribe result codes | Not published; observed 2026-12-22 (see [When the venue ends your session](#when-the-venue-ends-your-session)) |
+| Connection-limit 429 response | Documented, not observed; [#156](https://github.com/SharurTrading/projectx-rs/issues/156) |
 | Copier follower rejection | Reported, not observed |
 | History with `BarUnit::Tick` | Not tested |

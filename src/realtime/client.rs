@@ -53,6 +53,7 @@ impl RealtimeClient {
                 config,
                 lifecycle: ParkingMutex::new(Lifecycle::Disconnected),
                 lifecycle_changed: Notify::new(),
+                generation_token_session: ParkingMutex::new(None),
                 generation: AtomicU64::new(0),
                 reconnect_enabled: AtomicBool::new(false),
                 owner_cancel: CancellationToken::new(),
@@ -106,11 +107,12 @@ impl RealtimeClient {
     /// Captures the current socket for generation-scoped subscription admission.
     ///
     /// # Errors
-    /// Returns [`RealtimeError::NotConnected`] unless a socket is ready.
+    /// Returns [`RealtimeError::NotConnected`] unless a socket is ready, or
+    /// [`RealtimeError::SessionRevoked`] when the provider revoked the session.
     pub fn session(&self) -> Result<RealtimeSession, RealtimeError> {
         let lifecycle = self.inner.lifecycle.lock();
         let Lifecycle::Connected(session) = &*lifecycle else {
-            return Err(RealtimeError::NotConnected);
+            return Err(self.inner.unavailable());
         };
         Ok(RealtimeSession {
             inner: Arc::downgrade(&self.inner),

@@ -78,7 +78,19 @@ domain translation.
   triggers teardown. Actual socket failure and
   remote close permit transport recovery while Connect remains requested. Generation-ended evidence
   follows both socket-task joins. Explicit disconnect and dropping the final client owner cancel
-  owned work; operational session handles have no lifecycle authority.
+  owned work; operational session handles have no lifecycle authority. The two hubs are
+  independently owned: creating or connecting one never opens the other, and the market hub is
+  optional. A documented market-stream replacement (`GatewayMarketDataReplaced`, subscribe code
+  `MarketDataSessionReplaced = 4`) ends the market hub's Connect request, so recovery never takes
+  the stream back from the session that replaced it. The notice also ends the displaced generation;
+  the code alone leaves the socket open. Neither implies revoked authentication, writes the token,
+  or fabricates evidence on the user hub. A subscribe completion with any other nonzero result is a
+  typed refusal, never success. A documented revocation (`GatewayLogout`) fences real-time reconnect for exactly the provider session that
+  opened the generation — its validation rotations included, cleared only by full
+  reauthentication — without the real-time layer writing the token (PX-AUTH-01). Provider
+  notices whose payload shapes are unpublished are classified by invocation target alone, never
+  by an invented payload contract, and an HTTP 429 WebSocket upgrade refusal is a typed
+  connection-limit error, never a generic transport failure.
 - **PX-ORDER-01:** Order placement is not automatically retried because a timeout after submission
   is an ambiguous money-moving outcome. Retry policies must distinguish safe queries from mutations.
   Documented pending/unknown outcomes and unrecognized future mutation codes are ambiguous; only an

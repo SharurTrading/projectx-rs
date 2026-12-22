@@ -15,6 +15,7 @@ use super::error::RealtimeError;
 use super::event::{Hub, RealtimeEvent};
 use super::lifecycle::{Lifecycle, Session};
 use super::socket::join_socket_tasks;
+use crate::token::TokenSession;
 
 fn session_with_tasks(
     reader_task: JoinHandle<Result<(), RealtimeError>>,
@@ -24,6 +25,7 @@ fn session_with_tasks(
     Session {
         runtime: tokio::runtime::Handle::current(),
         generation: 1,
+        lineage: TokenSession::new(1),
         writer,
         cancellation: CancellationToken::new(),
         close_failed: Arc::new(AtomicBool::new(false)),
@@ -103,6 +105,7 @@ async fn concurrent_disconnect_waiters_both_receive_graceful_writer_failure() {
     let session = Session {
         runtime: tokio::runtime::Handle::current(),
         generation: 1,
+        lineage: TokenSession::new(1),
         writer,
         cancellation: CancellationToken::new(),
         close_failed: Arc::new(AtomicBool::new(false)),
@@ -160,6 +163,7 @@ async fn delayed_disconnect_waiters_retain_failure_after_another_generation_clos
         let session = Session {
             runtime: tokio::runtime::Handle::current(),
             generation,
+            lineage: TokenSession::new(u128::from(generation)),
             writer,
             cancellation: CancellationToken::new(),
             close_failed: Arc::new(AtomicBool::new(false)),

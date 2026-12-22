@@ -10,6 +10,11 @@ use crate::{AccountId, ContractId};
 use super::error::RealtimeError;
 use super::event::Hub;
 use super::event_flow::RealtimeGeneration;
+use super::invocation::{
+    SUBSCRIBE_ACCOUNTS_TARGET, SUBSCRIBE_CONTRACT_DEPTH_TARGET, SUBSCRIBE_CONTRACT_QUOTES_TARGET,
+    SUBSCRIBE_CONTRACT_TRADES_TARGET, SUBSCRIBE_ORDERS_TARGET, SUBSCRIBE_POSITIONS_TARGET,
+    SUBSCRIBE_TRADES_TARGET,
+};
 use super::lifecycle::RealtimeInner;
 
 /// Subscription and invocation admission bound to one exact ready socket.
@@ -47,13 +52,15 @@ impl RealtimeSession {
     ///
     /// # Errors
     ///
-    /// Returns a real-time invocation error.
+    /// Returns a real-time invocation error, including
+    /// [`RealtimeError::MarketDataSessionReplaced`] when another API-key
+    /// session holds the market-data stream.
     pub async fn subscribe_contract_trades(
         &self,
         contract: &ContractId,
     ) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::Market)?;
-        self.contract_invocation("SubscribeContractTrades", contract)
+        self.contract_invocation(SUBSCRIBE_CONTRACT_TRADES_TARGET, contract)
             .await
     }
 
@@ -75,13 +82,15 @@ impl RealtimeSession {
     ///
     /// # Errors
     ///
-    /// Returns a real-time invocation error.
+    /// Returns a real-time invocation error, including
+    /// [`RealtimeError::MarketDataSessionReplaced`] when another API-key
+    /// session holds the market-data stream.
     pub async fn subscribe_contract_quotes(
         &self,
         contract: &ContractId,
     ) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::Market)?;
-        self.contract_invocation("SubscribeContractQuotes", contract)
+        self.contract_invocation(SUBSCRIBE_CONTRACT_QUOTES_TARGET, contract)
             .await
     }
 
@@ -103,13 +112,15 @@ impl RealtimeSession {
     ///
     /// # Errors
     ///
-    /// Returns a real-time invocation error.
+    /// Returns a real-time invocation error, including
+    /// [`RealtimeError::MarketDataSessionReplaced`] when another API-key
+    /// session holds the market-data stream.
     pub async fn subscribe_contract_depth(
         &self,
         contract: &ContractId,
     ) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::Market)?;
-        self.contract_invocation("SubscribeContractMarketDepth", contract)
+        self.contract_invocation(SUBSCRIBE_CONTRACT_DEPTH_TARGET, contract)
             .await
     }
 
@@ -134,7 +145,7 @@ impl RealtimeSession {
     /// Returns a real-time invocation error.
     pub async fn subscribe_accounts(&self) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::User)?;
-        self.send_invocation("SubscribeAccounts".to_owned(), &[])
+        self.send_invocation(SUBSCRIBE_ACCOUNTS_TARGET.to_owned(), &[])
             .await
     }
 
@@ -156,7 +167,8 @@ impl RealtimeSession {
     /// Returns a real-time invocation error.
     pub async fn subscribe_orders(&self, account: AccountId) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::User)?;
-        self.account_invocation("SubscribeOrders", account).await
+        self.account_invocation(SUBSCRIBE_ORDERS_TARGET, account)
+            .await
     }
 
     /// Unsubscribes from order updates for an account.
@@ -176,7 +188,8 @@ impl RealtimeSession {
     /// Returns a real-time invocation error.
     pub async fn subscribe_positions(&self, account: AccountId) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::User)?;
-        self.account_invocation("SubscribePositions", account).await
+        self.account_invocation(SUBSCRIBE_POSITIONS_TARGET, account)
+            .await
     }
 
     /// Unsubscribes from position updates for an account.
@@ -197,7 +210,8 @@ impl RealtimeSession {
     /// Returns a real-time invocation error.
     pub async fn subscribe_trades(&self, account: AccountId) -> Result<(), RealtimeError> {
         self.ensure_hub(Hub::User)?;
-        self.account_invocation("SubscribeTrades", account).await
+        self.account_invocation(SUBSCRIBE_TRADES_TARGET, account)
+            .await
     }
 
     /// Unsubscribes from trade updates for an account.

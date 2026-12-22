@@ -34,6 +34,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The next event retains its place after this loss notification.
                 tracing::warn!("real-time continuity lost; application recovery required");
             }
+            RealtimeEvent::MarketDataReplaced | RealtimeEvent::SessionRevoked { .. } => {
+                // Neither reconnects by itself: another session holds the
+                // stream, or the login has ended.
+                break;
+            }
             _ => {}
         }
     }
