@@ -269,8 +269,8 @@ Do not blindly retry an uncertain mutation or infer that an uncertain subscripti
 SignalR control traffic remains internal. The client sends a type-6 keepalive after 15 seconds
 without an outbound frame and continues processing provider keepalives and invocation completions
 across malformed application records. A valid provider close ends the active generation;
-the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect
-or dropping the owner cancels recovery. WebSocket probes run every 15 seconds; an unanswered probe
+the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect,
+dropping the owner, or a market stream another session took over cancels recovery. WebSocket probes run every 15 seconds; an unanswered probe
 for 15 seconds ends that failed socket. Ordinary application-data silence has no deadline.
 
 ### Optional market hub
@@ -301,16 +301,18 @@ This client surfaces each case distinctly:
 - `GatewayMarketDataReplaced` on the market hub becomes `RealtimeEvent::MarketDataReplaced`, in
   source order, and ends only that market generation (`Disconnected` follows). It never implies
   revoked authentication, never touches the token, and fabricates no evidence on the independent
-  user hub. While Connect remains requested, transport recovery opens a replacement market
-  generation — displacing the other session in turn — so an application that must not fight for
-  the stream should disconnect its market client instead, or never connect it (above). A Market
-  Hub contract-subscribe completion with a numeric result of `4` returns
+  user hub. It also ends that hub's Connect request: background recovery stays off, because
+  reopening the hub would displace the other session in turn and two recovering clients would
+  exchange the stream forever. Call `connect()` after `Disconnected` to take the stream back
+  deliberately. A Market Hub contract-subscribe completion with a numeric result of `4` returns
   `RealtimeError::MarketDataSessionReplaced`; like every invocation outcome, it never closes the
-  socket by itself.
+  socket by itself, but it ends the Connect request as the notice does.
 - `GatewayLogout` on either hub becomes `RealtimeEvent::SessionRevoked` and ends that generation.
+  Its `reason` carries the provider's own words when the notice's first argument is text.
   The provider session that opened the generation is fenced: every hub client sharing it refuses
   to connect or reconnect with any token from that session, validation rotations included
-  (`RealtimeError::SessionRevoked` before any network I/O), and background recovery stays silent
+  (`RealtimeError::SessionRevoked` before any network I/O), an invocation the revocation cut off
+  returns the same error instead of a generic ended socket, and background recovery stays silent
   instead of retrying with the revoked session's tokens. The fence is admission state only — the
   real-time layer never writes or clears the token, and the HTTP session remains the sole token
   writer. Only a full `authenticate()` installs a new session and clears the fence, after which
@@ -319,16 +321,19 @@ This client surfaces each case distinctly:
   distinct from a generic transport failure. Close connections that are no longer needed before
   retrying.
 
-The provider publishes neither notice's argument shape nor the wire container for the subscribe
-code, so the client classifies narrowly rather than inventing shapes: notices are recognized by
-type-1 invocation target alone with any (or no) arguments, only a numeric completion result of
-exactly `4` on the three Market Hub contract-subscribe targets becomes
-`MarketDataSessionReplaced`, and no `Retry-After` value is claimed for the upgrade refusal.
-Deterministic synthetic fixtures cover these classified shapes; capturing the live frames remains
-operator-controlled work tracked in
-[#156](https://github.com/SharurTrading/projectx-rs/issues/156). The
-[behaviour guide](docs/behaviour-guide.md) records the dated documented contract alongside the
-historical session observations it supersedes.
+One owner should authenticate again after a revocation: both hubs of the session report it.
+
+Subscribe calls answer with a number. Zero is accepted; every other result on a typed subscribe
+target returns `RealtimeError::SubscriptionRefused` with the provider's code, because nothing was
+subscribed and no rows will arrive. An unknown contract or account has answered `1` and an expired
+contract `2`.
+
+The provider does not publish these wire shapes. They were captured on a practice account on
+2026-12-22 and recorded in the [behaviour guide](docs/behaviour-guide.md), beside the documented
+contract and the older session observations it supersedes. Notices are still recognized by type-1
+invocation target alone, with any or no arguments, and no `Retry-After` value is claimed for the
+upgrade refusal, which has not been observed live
+([#156](https://github.com/SharurTrading/projectx-rs/issues/156)).
 
 ### Ordered transport gaps
 

@@ -6,7 +6,7 @@
 use std::{sync::Weak, time::Duration};
 
 use data_encoding::BASE64;
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use rand::{TryRng as _, rngs::SysRng};
 use reqwest::{StatusCode, Version, header};
 use serde_json::Value;
@@ -331,7 +331,20 @@ where
         loop {
             let message = tokio::select! {
                 biased;
-                () = cancellation.cancelled() => return Ok(()),
+                () = cancellation.cancelled() => {
+                    // A failed writer cancels this reader too. A notice the
+                    // provider sent before the failure still decides whether
+                    // recovery may reopen the hub.
+                    while let Some(Some(Ok(message))) = read.next().now_or_never() {
+                        if let Message::Text(text) = message
+                            && let Some(inner) = inner.upgrade()
+                            && inner.process_final_notices(generation, text.as_ref())?
+                        {
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
                 message = read.next() => message,
             };
             if let Some(owner) = inner.upgrade() {

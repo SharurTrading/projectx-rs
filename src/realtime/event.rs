@@ -62,13 +62,13 @@ pub enum RealtimeEvent {
     /// fabricates no evidence on the independent [`Hub::User`] client, and
     /// REST calls are unaffected. The displaced generation then ends and
     /// [`Self::Disconnected`] follows, because the provider states that the
-    /// replaced connection stops receiving market data. While `connect`
-    /// remains requested, the transport opens a replacement generation and
-    /// emits [`Self::Reconnected`], which displaces the other session in
-    /// turn. Call
-    /// [`disconnect`](crate::RealtimeClient::disconnect) on the market
-    /// client — for example when running without live market data — when
-    /// this application must not fight for the stream.
+    /// replaced connection stops receiving market data.
+    ///
+    /// Replacement also ends the caller's connect request: background
+    /// recovery stays off, because reopening the hub would displace the
+    /// other session in turn and two recovering clients would exchange the
+    /// stream forever. Call [`connect`](crate::RealtimeClient::connect)
+    /// after [`Self::Disconnected`] to take the stream back deliberately.
     ///
     /// The provider does not publish the notice's argument shape, so the
     /// client recognizes the invocation by target alone and retains no
@@ -91,8 +91,12 @@ pub enum RealtimeEvent {
     /// The current generation ends after this event and
     /// [`Self::Disconnected`] follows. The provider does not publish the
     /// notice's argument shape, so the client recognizes the invocation
-    /// by target alone and retains no payload for it.
-    SessionRevoked,
+    /// by target alone, whatever its arguments.
+    SessionRevoked {
+        /// The provider's own words, when the notice's first argument is
+        /// text; `None` for a notice with no arguments or another shape.
+        reason: Option<String>,
+    },
     /// A provider type-1 invocation with an exact raw entity retained for typed decoding.
     Invocation(SignalRInvocation),
     /// A decoded `SignalR` JSON message.

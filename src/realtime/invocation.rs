@@ -19,18 +19,31 @@ pub(super) const MARKET_DATA_REPLACED_TARGET: &str = "GatewayMarketDataReplaced"
 /// Provider notice sent when the session behind the connection is revoked.
 pub(super) const SESSION_REVOKED_TARGET: &str = "GatewayLogout";
 /// The provider's published `MarketDataSessionReplaced` subscribe code.
-pub(super) const MARKET_DATA_SESSION_REPLACED_CODE: u64 = 4;
+pub(super) const MARKET_DATA_SESSION_REPLACED_CODE: i64 = 4;
 /// Market Hub target subscribing to contract trades.
 pub(super) const SUBSCRIBE_CONTRACT_TRADES_TARGET: &str = "SubscribeContractTrades";
 /// Market Hub target subscribing to contract quotes.
 pub(super) const SUBSCRIBE_CONTRACT_QUOTES_TARGET: &str = "SubscribeContractQuotes";
 /// Market Hub target subscribing to contract market depth.
 pub(super) const SUBSCRIBE_CONTRACT_DEPTH_TARGET: &str = "SubscribeContractMarketDepth";
-/// Market Hub contract-subscribe targets the published code applies to.
-pub(super) const MARKET_SUBSCRIBE_TARGETS: [&str; 3] = [
+/// User Hub target subscribing to every account of the login.
+pub(super) const SUBSCRIBE_ACCOUNTS_TARGET: &str = "SubscribeAccounts";
+/// User Hub target subscribing to one account's orders.
+pub(super) const SUBSCRIBE_ORDERS_TARGET: &str = "SubscribeOrders";
+/// User Hub target subscribing to one account's positions.
+pub(super) const SUBSCRIBE_POSITIONS_TARGET: &str = "SubscribePositions";
+/// User Hub target subscribing to one account's trades.
+pub(super) const SUBSCRIBE_TRADES_TARGET: &str = "SubscribeTrades";
+/// Subscribe targets, whose numeric completion result is zero only when the
+/// provider accepted the subscription.
+pub(super) const SUBSCRIBE_TARGETS: [&str; 7] = [
     SUBSCRIBE_CONTRACT_TRADES_TARGET,
     SUBSCRIBE_CONTRACT_QUOTES_TARGET,
     SUBSCRIBE_CONTRACT_DEPTH_TARGET,
+    SUBSCRIBE_ACCOUNTS_TARGET,
+    SUBSCRIBE_ORDERS_TARGET,
+    SUBSCRIBE_POSITIONS_TARGET,
+    SUBSCRIBE_TRADES_TARGET,
 ];
 
 #[derive(Serialize)]
@@ -70,6 +83,13 @@ impl SignalRFrame<'_> {
         self.target
             .map(|raw| serde_json::from_str(raw.get()).map_err(RealtimeError::Decode))
             .transpose()
+    }
+
+    /// The first argument when it is text. A notice's argument shape is
+    /// unpublished, so any other shape offers no words rather than an error.
+    pub(super) fn first_text_argument(&self) -> Option<String> {
+        let arguments: Vec<&RawValue> = serde_json::from_str(self.arguments?.get()).ok()?;
+        serde_json::from_str(arguments.first()?.get()).ok()
     }
 }
 
@@ -272,10 +292,10 @@ pub(super) enum CompletionOutcome {
     Succeeded,
     /// The provider sent a string `error`.
     Rejected,
-    /// The provider returned an unsigned-integer `result` code. Only the
-    /// one documented code is interpreted, by the invocation's owner;
-    /// every other result shape keeps the succeeded treatment.
-    NumericResult(u64),
+    /// The provider returned an integer `result` code, which the
+    /// invocation's owner interprets for subscribe targets. Every other
+    /// result shape keeps the succeeded treatment.
+    NumericResult(i64),
 }
 
 pub(super) fn completion(value: &Value) -> Result<(&str, CompletionOutcome), RealtimeError> {
@@ -299,7 +319,7 @@ pub(super) fn completion(value: &Value) -> Result<(&str, CompletionOutcome), Rea
         Some(_) => {
             return Err(RealtimeError::Protocol("completion error was not a string"));
         }
-        None => match object.get("result").and_then(Value::as_u64) {
+        None => match object.get("result").and_then(Value::as_i64) {
             Some(code) => CompletionOutcome::NumericResult(code),
             None => CompletionOutcome::Succeeded,
         },

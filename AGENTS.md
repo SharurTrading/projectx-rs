@@ -81,9 +81,11 @@ domain translation.
   owned work; operational session handles have no lifecycle authority. The two hubs are
   independently owned: creating or connecting one never opens the other, and the market hub is
   optional. A documented market-stream replacement (`GatewayMarketDataReplaced`, subscribe code
-  `MarketDataSessionReplaced = 4`) ends only the displaced market generation; it never implies
-  revoked authentication, writes the token, or fabricates evidence on the user hub. A documented
-  revocation (`GatewayLogout`) fences real-time reconnect for exactly the provider session that
+  `MarketDataSessionReplaced = 4`) ends the market hub's Connect request, so recovery never takes
+  the stream back from the session that replaced it. The notice also ends the displaced generation;
+  the code alone leaves the socket open. Neither implies revoked authentication, writes the token,
+  or fabricates evidence on the user hub. A subscribe completion with any other nonzero result is a
+  typed refusal, never success. A documented revocation (`GatewayLogout`) fences real-time reconnect for exactly the provider session that
   opened the generation — its validation rotations included, cleared only by full
   reauthentication — without the real-time layer writing the token (PX-AUTH-01). Provider
   notices whose payload shapes are unpublished are classified by invocation target alone, never

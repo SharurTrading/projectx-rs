@@ -245,9 +245,14 @@ impl TokenStore {
     ///
     /// This fences real-time connection admission only. The token value
     /// and revision are untouched, so REST handling — including its own
-    /// 401 invalidation — is unchanged.
+    /// 401 invalidation — is unchanged. A late notice for a superseded
+    /// session changes nothing: no hub can connect with its tokens any
+    /// more, and it must not displace the current session's own fence.
     pub(crate) fn mark_realtime_session_revoked(&self, session: TokenSession) {
-        self.state.lock().realtime_revoked_session = Some(session.0);
+        let mut state = self.state.lock();
+        if state.session == session.0 {
+            state.realtime_revoked_session = Some(session.0);
+        }
     }
 
     /// Returns whether real-time admission is fenced for `session`.
@@ -698,6 +703,30 @@ mod tests {
             .unwrap_or_else(|| panic!("reauthenticated token must exist"));
         assert_ne!(reauthenticated.session(), initial.session());
         assert!(!store.realtime_session_revoked(reauthenticated.session()));
+    }
+
+    #[test]
+    fn a_late_revocation_of_an_older_session_keeps_the_newer_one_fenced() {
+        let store = Arc::new(TokenStore::default());
+        let mut sessions = Vec::new();
+        for token in ["first-token", "second-token"] {
+            assert!(
+                store
+                    .begin_authentication()
+                    .commit(SecretString::from(token))
+            );
+            sessions.push(
+                store
+                    .versioned_snapshot()
+                    .unwrap_or_else(|| panic!("fixture token must exist"))
+                    .session(),
+            );
+        }
+
+        store.mark_realtime_session_revoked(sessions[1]);
+        store.mark_realtime_session_revoked(sessions[0]);
+
+        assert!(store.realtime_session_revoked(sessions[1]));
     }
 
     #[test]

@@ -174,17 +174,21 @@ never as one of the others.
   `RealtimeEvent::MarketDataReplaced`, in stream order, and ends only
   that market generation; `Disconnected` follows. Your login, your
   user hub and your REST session are untouched: a replacement is not a
-  revocation and raises no user-hub gap. While you leave the market
-  client connected-on-request, it opens a replacement generation and
-  emits `Reconnected` — which takes the stream back from the other
-  session. If your process must not fight for the stream, disconnect
-  the market client, or never connect it (see [Two hubs](#two-hubs)).
+  revocation and raises no user-hub gap. The client does not reconnect
+  that hub by itself, because doing so would take the stream back and
+  two recovering clients would swap it every few seconds. Call
+  `connect` again after `Disconnected` when you want the stream back.
 - A market subscribe answered with a numeric completion result of `4`
   fails with `RealtimeError::MarketDataSessionReplaced` and subscribes
-  nothing. The socket stays open; a single invocation outcome never
-  ends a generation. No other completion code is interpreted.
+  nothing. The socket stays open, because a single invocation outcome
+  never ends a generation, but the client will not reconnect the hub by
+  itself if that socket later drops.
+- A subscribe on either hub answered with any other nonzero result fails
+  with `RealtimeError::SubscriptionRefused` and the venue's code. Treat it
+  as "nothing will arrive": on the user hub it means missing fills.
 - `GatewayLogout` on either hub arrives as
-  `RealtimeEvent::SessionRevoked` and ends that generation. The client
+  `RealtimeEvent::SessionRevoked` and ends that generation. Its
+  `reason` is the venue's own text when the notice carries any. The client
   then refuses to connect or reconnect any hub with a token from the
   revoked session, validation rotations included
   (`RealtimeError::SessionRevoked`, before any network traffic), and
@@ -196,13 +200,27 @@ never as one of the others.
   `RealtimeError::ConnectionRateLimited`. Close market connections
   you no longer use and connect again.
 
-Unverified: the venue does not publish either notice's argument shape,
-the wire container for code `4`, whether it closes a replaced market
-socket itself, or any `Retry-After` on the connection-limit 429. The
-client therefore recognizes notices by invocation target alone and
-classifies only the one documented numeric code on market subscribe
-completions; synthetic fixtures pin those shapes. Capturing the live
-frames is tracked in
+Observed (practice account, 2026-12-22), since the venue publishes none
+of these shapes:
+
+- Subscribing takes the stream over, not connecting. A second session's
+  open market hub disturbed nothing for five seconds; its first
+  subscribe made the first session's hub receive
+  `{"type":1,"target":"GatewayMarketDataReplaced","arguments":[]}`.
+- The venue leaves the replaced socket open. No market rows follow, and
+  a subscribe on it completes with `"result":4`. The user hub and REST
+  validation of the replaced session kept working, and the second login
+  revoked nothing.
+- Subscribing again from the first session took the stream straight back.
+- A REST logout pushed `GatewayLogout` with one text argument, "You have
+  been signed out.", then a type-7 record and a normal close, to every
+  open hub of that login. The logged-out token still opened a user hub
+  seconds later, so a refused upgrade does not stand in for the notice.
+- A subscribe completes with `"result":0` when accepted, `1` for an
+  unknown contract or an account of another login, and `2` for an
+  expired contract. An unsubscribe completes with `"result":null`.
+
+Unverified: any `Retry-After` on the connection-limit 429, tracked in
 [#156](https://github.com/SharurTrading/projectx-rs/issues/156).
 
 Historical observations (recorded before the documented contract
@@ -228,9 +246,10 @@ session and an API-key market stream may coexist; whether a given
 configured setup permits it remains that setup's rule.
 
 Our advice: on `SessionRevoked`, treat the session as ended. Allow only
-cancels and closes, and log in again before reconnecting a hub. On
-`MarketDataReplaced`, decide who owns the market stream: keep the
-market client connected to take it back, or disconnect it — your user
+cancels and closes, and log in again before reconnecting a hub. Both hubs
+report the same revocation, so let one owner do that login. On
+`MarketDataReplaced`, decide who owns the market stream: connect the
+market client again to take it back, or leave it down — your user
 hub and execution are unaffected either way.
 
 ### Ambiguous outcomes
@@ -705,9 +724,8 @@ A short checklist from what we learned:
     as the end of the session: log in again before reconnecting, and do
     not expect the client to retry with the revoked token.
 15. Treat `RealtimeEvent::MarketDataReplaced` as a market-stream
-    ownership decision, not a logout. Disconnect the market client (or
-    never connect it) when another session or the web platform should
-    own the stream; the user hub and REST keep working regardless.
+    ownership decision, not a logout. The market client stays down until
+    you connect it again; the user hub and REST keep working regardless.
 
 ## Known gaps
 
@@ -727,6 +745,7 @@ These are limits of the venue or of our evidence, not promises.
 | Bracket legs on a partly filled parent | Not stated |
 | Bracket legs after another way of going flat | Not seen |
 | Service after `GatewayLogout` | Revocation documented 2026-12-21; continued service not stated |
-| Notice payloads and code-4 wire container | Not published; live capture in [#156](https://github.com/SharurTrading/projectx-rs/issues/156) |
+| Notice payloads and subscribe result codes | Not published; observed 2026-12-22 (see [When the venue ends your session](#when-the-venue-ends-your-session)) |
+| Connection-limit 429 response | Documented, not observed; [#156](https://github.com/SharurTrading/projectx-rs/issues/156) |
 | Copier follower rejection | Reported, not observed |
 | History with `BarUnit::Tick` | Not tested |

@@ -2390,6 +2390,20 @@ async fn unterminated_trailing_record_latches_a_gap_on_the_user_hub() {
     server.await.unwrap_or_else(|e| panic!("server: {e}"));
 }
 
+async fn bind_fixture_listener() -> (TcpListener, std::net::SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
+    (listener, address)
+}
+
+fn drain_uris(received: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| received.try_recv().ok()).collect()
+}
+
 async fn mock_login_and_validate<'a>(
     http: &'a MockServer,
     token: &str,
@@ -2611,10 +2625,7 @@ async fn user_hub_only_connection_never_opens_the_market_hub() {
         .await
         .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
 
-    let mut uris = Vec::new();
-    while let Ok(uri) = uri_rx.try_recv() {
-        uris.push(uri);
-    }
+    let uris = drain_uris(&mut uri_rx);
     assert_eq!(uris.len(), 2, "connect and reconnect upgrades: {uris:?}");
     for uri in &uris {
         assert!(
@@ -2695,12 +2706,7 @@ async fn market_replacement_keeps_the_user_hub_and_rest_session_working() {
     let http = MockServer::start_async().await;
     let _mocks = mock_login_and_validate(&http, "replacement-synthetic-token").await;
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
-    let address = listener
-        .local_addr()
-        .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
+    let (listener, address) = bind_fixture_listener().await;
     let (uri_tx, mut uri_rx) = mpsc::unbounded_channel();
     let (replace_tx, replace_rx) = oneshot::channel();
     let server = spawn_market_replacement_server(listener, uri_tx, replace_rx);
@@ -2762,9 +2768,27 @@ async fn market_replacement_keeps_the_user_hub_and_rest_session_working() {
         .await
         .unwrap_or_else(|error| panic!("session must still validate: {error}"));
 
+    // The other session keeps the stream across a full watchdog interval.
+    let mut uris = drain_uris(&mut uri_rx);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), uri_rx.recv())
+            .await
+            .is_err(),
+        "recovery must not take the market stream back"
+    );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(8), market_events.recv()).await,
-        Ok(Some(RealtimeEvent::Reconnected))
+        market.subscribe_contract_quotes(&contract).await,
+        Err(RealtimeError::NotConnected)
+    ));
+
+    // Only a deliberate connect takes it back.
+    market
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("an explicit connect must resume: {error}"));
+    assert!(matches!(
+        market_events.recv().await,
+        Some(RealtimeEvent::Connected)
     ));
     market
         .subscribe_contract_quotes(&contract)
@@ -2781,10 +2805,7 @@ async fn market_replacement_keeps_the_user_hub_and_rest_session_working() {
         .await
         .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
 
-    let mut uris = Vec::new();
-    while let Ok(uri) = uri_rx.try_recv() {
-        uris.push(uri);
-    }
+    uris.extend(drain_uris(&mut uri_rx));
     assert_eq!(uris.len(), 3, "market, user, replacement market: {uris:?}");
     assert!(uris[0].starts_with("/hubs/market"));
     assert!(uris[1].starts_with("/hubs/user"));
@@ -2866,12 +2887,7 @@ async fn revocation_fences_the_session_until_reauthentication() {
         })
         .await;
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
-    let address = listener
-        .local_addr()
-        .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
+    let (listener, address) = bind_fixture_listener().await;
     let (uri_tx, mut uri_rx) = mpsc::unbounded_channel();
     let (revoke_tx, revoke_rx) = oneshot::channel();
     let server = spawn_revocation_server(listener, uri_tx, revoke_rx);
@@ -2903,10 +2919,14 @@ async fn revocation_fences_the_session_until_reauthentication() {
     revoke_tx
         .send(())
         .unwrap_or_else(|()| panic!("fixture revoke signal must send"));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), events.recv()).await,
-        Ok(Some(RealtimeEvent::SessionRevoked))
-    ));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the revocation must arrive")),
+        Some(RealtimeEvent::SessionRevoked {
+            reason: Some("Multiple sessions detected (synthetic)".to_owned())
+        })
+    );
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), events.recv()).await,
         Ok(Some(RealtimeEvent::Disconnected))
@@ -2914,6 +2934,18 @@ async fn revocation_fences_the_session_until_reauthentication() {
     // The revoked session is refused locally, before any upgrade.
     assert!(matches!(
         realtime.connect().await,
+        Err(RealtimeError::SessionRevoked)
+    ));
+    // A call on the ended hub, and on one that never connected, says why.
+    assert!(matches!(
+        realtime.subscribe_accounts().await,
+        Err(RealtimeError::SessionRevoked)
+    ));
+    assert!(matches!(
+        client
+            .realtime(Hub::Market)
+            .invoke("SyntheticTarget", &[])
+            .await,
         Err(RealtimeError::SessionRevoked)
     ));
     // Background recovery stays silent across a full watchdog interval:

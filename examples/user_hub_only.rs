@@ -51,10 +51,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 realtime.subscribe_positions(account).await?;
                 realtime.subscribe_trades(account).await?;
             }
-            RealtimeEvent::SessionRevoked => {
+            RealtimeEvent::SessionRevoked { reason } => {
                 // The revoked provider session is fenced for both hubs.
                 // Reauthenticate before reconnecting; the transport
                 // will not retry with the revoked token meanwhile.
+                tracing::warn!(?reason, "the provider revoked this session");
                 client.authenticate().await?;
             }
             RealtimeEvent::TransportGap => {

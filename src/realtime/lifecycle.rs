@@ -35,8 +35,8 @@ use super::event_flow::{
 };
 use super::invocation::{
     CompletionOutcome, MARKET_DATA_REPLACED_TARGET, MARKET_DATA_SESSION_REPLACED_CODE,
-    MARKET_SUBSCRIBE_TARGETS, SESSION_REVOKED_TARGET, SIGNALR_TERMINATOR, SignalRFrame,
-    SignalRInvocation, completion, encode_invocation,
+    SESSION_REVOKED_TARGET, SIGNALR_TERMINATOR, SUBSCRIBE_TARGETS, SignalRFrame, SignalRInvocation,
+    completion, encode_invocation,
 };
 use super::socket::{
     join_socket_tasks, negotiate_handshake, run_reader, run_writer, send_queued, upgrade_websocket,
@@ -190,10 +190,12 @@ enum SessionNotice {
 }
 
 impl SessionNotice {
-    const fn event(self) -> RealtimeEvent {
+    fn event(self, frame: &SignalRFrame<'_>) -> RealtimeEvent {
         match self {
             Self::MarketDataReplaced => RealtimeEvent::MarketDataReplaced,
-            Self::SessionRevoked => RealtimeEvent::SessionRevoked,
+            Self::SessionRevoked => RealtimeEvent::SessionRevoked {
+                reason: frame.first_text_argument(),
+            },
         }
     }
 }
@@ -257,9 +259,7 @@ impl RealtimeInner {
         // background recovery makes no attempt — and burns no
         // generation — with a token the provider has revoked. Absence
         // of a token keeps its existing MissingAuthToken path below.
-        if let Some(snapshot) = self.token.versioned_snapshot()
-            && self.token.realtime_session_revoked(snapshot.session())
-        {
+        if self.current_session_revoked() {
             return Err(RealtimeError::SessionRevoked);
         }
         let mut claim = self.begin_connect(reconnecting)?;
@@ -685,20 +685,32 @@ impl RealtimeInner {
             invocation_id: invocation_id.clone(),
             generation,
         };
-        send_queued(&writer, message)?;
+        if let Err(error) = send_queued(&writer, message) {
+            // The reader stops the writer before the lifecycle records the end.
+            return Err(match error {
+                RealtimeError::SendClosed if self.current_session_revoked() => {
+                    RealtimeError::SessionRevoked
+                }
+                error => error,
+            });
+        }
 
         match tokio::time::timeout(self.config.invocation_timeout, reply_rx).await {
             Ok(Ok(CompletionOutcome::Rejected)) => {
                 Err(RealtimeError::InvocationRejected { target })
             }
             Ok(Ok(CompletionOutcome::NumericResult(code)))
-                if code == MARKET_DATA_SESSION_REPLACED_CODE
-                    && self.hub == Hub::Market
-                    && MARKET_SUBSCRIBE_TARGETS.contains(&target.as_str()) =>
+                if code != 0 && SUBSCRIBE_TARGETS.contains(&target.as_str()) =>
             {
-                Err(RealtimeError::MarketDataSessionReplaced { target })
+                if code == MARKET_DATA_SESSION_REPLACED_CODE && self.hub == Hub::Market {
+                    self.end_connect_request(generation);
+                    Err(RealtimeError::MarketDataSessionReplaced { target })
+                } else {
+                    Err(RealtimeError::SubscriptionRefused { target, code })
+                }
             }
             Ok(Ok(CompletionOutcome::Succeeded | CompletionOutcome::NumericResult(_))) => Ok(()),
+            Ok(Err(_)) if self.current_session_revoked() => Err(RealtimeError::SessionRevoked),
             Ok(Err(_)) => Err(RealtimeError::InvocationSessionEnded { target }),
             Err(_) => Err(RealtimeError::InvocationTimedOut { target }),
         }
@@ -712,7 +724,7 @@ impl RealtimeInner {
     ) -> Result<(u64, mpsc::Sender<Message>), RealtimeError> {
         let lifecycle = self.lifecycle.lock();
         let Lifecycle::Connected(session) = &*lifecycle else {
-            return Err(RealtimeError::NotConnected);
+            return Err(self.unavailable());
         };
         if expected.is_some_and(|expected| expected.0 != session.generation) {
             return Err(RealtimeError::StaleGeneration);
@@ -803,13 +815,7 @@ impl RealtimeInner {
             1 => {
                 let target = header.target()?;
                 if let Some(notice) = self.classify_session_notice(target.as_deref()) {
-                    // A notice from a stale generation ends that reader
-                    // without publishing or fencing anything.
-                    if self.publish(generation, notice.event())? == PublishOutcome::Published
-                        && notice == SessionNotice::SessionRevoked
-                    {
-                        self.fence_revoked_generation(generation);
-                    }
+                    self.settle_session_notice(generation, notice, &header)?;
                     return Ok(ProcessOutcome::Close);
                 }
                 let invocation = SignalRInvocation::from_frame_with_target(&header, target)?
@@ -879,10 +885,71 @@ impl RealtimeInner {
         }
     }
 
+    // Admission closes before publication, so a consumer reacting to the
+    // event already observes it, whether or not anyone still receives it.
+    fn settle_session_notice(
+        &self,
+        generation: u64,
+        notice: SessionNotice,
+        frame: &SignalRFrame<'_>,
+    ) -> Result<(), RealtimeError> {
+        match notice {
+            SessionNotice::MarketDataReplaced => self.end_connect_request(generation),
+            SessionNotice::SessionRevoked => self.fence_revoked_generation(generation),
+        }
+        self.publish(generation, notice.event(frame)).map(|_| ())
+    }
+
+    // Finds a session notice among records whose ordinary data is already
+    // forfeit to a failed socket; returns whether one was settled.
+    pub(super) fn process_final_notices(
+        &self,
+        generation: u64,
+        text: &str,
+    ) -> Result<bool, RealtimeError> {
+        for record in text.split_terminator(SIGNALR_TERMINATOR) {
+            let Ok(frame) = serde_json::from_str::<SignalRFrame<'_>>(record) else {
+                continue;
+            };
+            if frame.message_type().is_ok_and(|kind| kind == 1)
+                && let Ok(target) = frame.target()
+                && let Some(notice) = self.classify_session_notice(target.as_deref())
+            {
+                self.settle_session_notice(generation, notice, &frame)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn current_session_revoked(&self) -> bool {
+        self.token
+            .versioned_snapshot()
+            .is_some_and(|token| self.token.realtime_session_revoked(token.session()))
+    }
+
+    // Why a hub without a ready socket refuses a call.
+    pub(super) fn unavailable(&self) -> RealtimeError {
+        if self.current_session_revoked() {
+            RealtimeError::SessionRevoked
+        } else {
+            RealtimeError::NotConnected
+        }
+    }
+
+    // Recovery would displace the session that took the stream, whose own
+    // recovery would displace this one. Only an explicit connect resumes.
+    fn end_connect_request(&self, generation: u64) {
+        if self.lifecycle.lock().generation() == Some(generation) {
+            self.reconnect_enabled.store(false, Ordering::Release);
+            self.stop_watchdog();
+        }
+    }
+
     // Fences exactly the provider session recorded for `generation`
     // when it was installed, regardless of how far teardown has since
-    // progressed. Publication already proved this generation is the
-    // installed one, so its record is the latest.
+    // progressed. A replaced record belongs to a later generation and
+    // is left alone.
     fn fence_revoked_generation(&self, generation: u64) {
         let recorded = *self.generation_token_session.lock();
         if let Some((recorded_generation, token_session)) = recorded
