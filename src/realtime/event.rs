@@ -8,6 +8,12 @@ use serde_json::Value;
 use super::invocation::SignalRInvocation;
 
 /// `ProjectX` real-time hub.
+///
+/// The hubs are independent: [`crate::Client::realtime`] creates a client
+/// for exactly the hub requested, and constructing or connecting one hub
+/// never opens the other. An application that does not need live market
+/// data can connect only [`Hub::User`]; account monitoring and execution
+/// then work without occupying the single API market-data stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Hub {
@@ -48,6 +54,49 @@ pub enum RealtimeEvent {
     /// later records remain available without an acknowledgment. Consumers
     /// choose their own recovery boundary when they receive this notification.
     TransportGap,
+    /// Another API-key session for the same user took over the market-data
+    /// stream; the provider sent its `GatewayMarketDataReplaced` notice.
+    ///
+    /// This event is emitted only on [`Hub::Market`] and in source order.
+    /// The login itself stays valid: this event is not a revocation, it
+    /// fabricates no evidence on the independent [`Hub::User`] client, and
+    /// REST calls are unaffected. The displaced generation then ends and
+    /// [`Self::Disconnected`] follows, because the provider states that the
+    /// replaced connection stops receiving market data.
+    ///
+    /// Replacement also ends the caller's connect request: background
+    /// recovery stays off, because reopening the hub would displace the
+    /// other session in turn and two recovering clients would exchange the
+    /// stream forever. Call [`connect`](crate::RealtimeClient::connect)
+    /// after [`Self::Disconnected`] to take the stream back deliberately.
+    ///
+    /// The provider does not publish the notice's argument shape, so the
+    /// client recognizes the invocation by target alone and retains no
+    /// payload for it.
+    MarketDataReplaced,
+    /// The provider revoked this session; it sent its `GatewayLogout`
+    /// notice.
+    ///
+    /// The provider session that opened this generation is fenced:
+    /// neither hub client created from the same [`crate::Client`] (or
+    /// clones sharing its session) will reconnect with any token from
+    /// that session, validation rotations included, and an explicit
+    /// `connect` returns
+    /// [`RealtimeError::SessionRevoked`](crate::RealtimeError::SessionRevoked).
+    /// Authenticate again through [`crate::Client::authenticate`] — the
+    /// HTTP session remains the sole token writer — after which reconnect
+    /// with the new session proceeds normally. The fence never edits or
+    /// clears the token itself, and REST handling is unchanged.
+    ///
+    /// The current generation ends after this event and
+    /// [`Self::Disconnected`] follows. The provider does not publish the
+    /// notice's argument shape, so the client recognizes the invocation
+    /// by target alone, whatever its arguments.
+    SessionRevoked {
+        /// The provider's own words, when the notice's first argument is
+        /// text; `None` for a notice with no arguments or another shape.
+        reason: Option<String>,
+    },
     /// A provider type-1 invocation with an exact raw entity retained for typed decoding.
     Invocation(SignalRInvocation),
     /// A decoded `SignalR` JSON message.

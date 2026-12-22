@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use httpmock::prelude::*;
 use projectx_client::{
-    Client, ContractId, Credentials, Endpoints, Hub, RealtimeError, RealtimeEvent,
+    AccountId, Client, ContractId, Credentials, Endpoints, Hub, RealtimeError, RealtimeEvent,
     SignalRInvocation,
 };
 use serde_json::{Value, json};
@@ -2390,6 +2390,143 @@ async fn unterminated_trailing_record_latches_a_gap_on_the_user_hub() {
     server.await.unwrap_or_else(|e| panic!("server: {e}"));
 }
 
+async fn bind_fixture_listener() -> (TcpListener, std::net::SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
+    (listener, address)
+}
+
+fn drain_uris(received: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| received.try_recv().ok()).collect()
+}
+
+async fn mock_login_and_validate<'a>(
+    http: &'a MockServer,
+    token: &str,
+) -> (httpmock::Mock<'a>, httpmock::Mock<'a>) {
+    let login = http
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/Auth/loginKey");
+            then.status(200).json_body(json!({
+                "success": true,
+                "errorCode": 0,
+                "token": token
+            }));
+        })
+        .await;
+    let validate = http
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/Auth/validate");
+            then.status(200)
+                .json_body(json!({"success": true, "errorCode": 0}));
+        })
+        .await;
+    (login, validate)
+}
+
+async fn answer_one_invocation(socket: &mut WebSocketStream<tokio::net::TcpStream>) -> bool {
+    // Returns false when the socket ends. Non-invocation frames (SignalR
+    // keepalives, pings) need no fixture reply.
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(frame))) => {
+                let payload: Value = serde_json::from_str(frame.trim_end_matches(TERMINATOR))
+                    .unwrap_or_else(|error| panic!("fixture frame must be JSON: {error}"));
+                let Some(invocation_id) = payload.get("invocationId").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                socket
+                    .send(Message::Text(
+                        format!(
+                            "{}{}",
+                            json!({"type": 3, "invocationId": invocation_id}),
+                            TERMINATOR
+                        )
+                        .into(),
+                    ))
+                    .await
+                    .unwrap_or_else(|error| panic!("fixture completion must send: {error}"));
+                return true;
+            }
+            Some(Ok(Message::Close(_))) => {
+                socket
+                    .flush()
+                    .await
+                    .unwrap_or_else(|error| panic!("close response must flush: {error}"));
+                return false;
+            }
+            Some(Err(_)) | None => return false,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+async fn answer_invocations_until_close(socket: &mut WebSocketStream<tokio::net::TcpStream>) {
+    while answer_one_invocation(socket).await {}
+}
+
+fn spawn_user_hub_only_server(
+    listener: TcpListener,
+    uri_tx: mpsc::UnboundedSender<String>,
+    drop_first_rx: oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut first, first_uri) = accept_socket(&listener).await;
+        uri_tx
+            .send(first_uri)
+            .unwrap_or_else(|_| panic!("fixture URI report must send"));
+        complete_handshake(&mut first).await;
+        assert!(answer_one_invocation(&mut first).await);
+        first
+            .send(Message::Text(
+                format!(
+                    "{}{}",
+                    json!({
+                        "type": 1,
+                        "target": "GatewayUserAccount",
+                        "arguments": [{"id": 42, "name": "synthetic", "balance": 1.5}],
+                    }),
+                    TERMINATOR
+                )
+                .into(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("fixture account push must send: {error}"));
+        // Hold the socket until the test asks for a drop, answering any
+        // further subscriptions meanwhile.
+        let mut drop_first_rx = drop_first_rx;
+        loop {
+            tokio::select! {
+                answered = answer_one_invocation(&mut first) => {
+                    if !answered {
+                        return;
+                    }
+                }
+                signal = &mut drop_first_rx => {
+                    signal.unwrap_or_else(|error| panic!("drop signal must arrive: {error}"));
+                    break;
+                }
+            }
+        }
+        first
+            .close(None)
+            .await
+            .unwrap_or_else(|error| panic!("fixture first socket must close: {error}"));
+
+        let (mut second, second_uri) = accept_socket(&listener).await;
+        uri_tx
+            .send(second_uri)
+            .unwrap_or_else(|_| panic!("fixture URI report must send"));
+        complete_handshake(&mut second).await;
+        answer_invocations_until_close(&mut second).await;
+    })
+}
+
 #[tokio::test]
 async fn held_user_receiver_preserves_each_loss_and_the_valid_suffix() {
     let records = format!(
@@ -2409,4 +2546,504 @@ async fn held_user_receiver_preserves_each_loss_and_the_valid_suffix() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn user_hub_only_connection_never_opens_the_market_hub() {
+    let http = MockServer::start_async().await;
+    let _mocks = mock_login_and_validate(&http, "user-only-synthetic-token").await;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
+    let (uri_tx, mut uri_rx) = mpsc::unbounded_channel();
+    let (drop_first_tx, drop_first_rx) = oneshot::channel();
+    let server = spawn_user_hub_only_server(listener, uri_tx, drop_first_rx);
+
+    let client = fixture_client(&http, address);
+    authenticate_fixture(&client).await;
+    // The market hub is optional: this client is never even constructed.
+    let realtime = client.realtime(Hub::User);
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    realtime
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must connect: {error}"));
+    assert!(matches!(
+        events.recv().await,
+        Some(RealtimeEvent::Connected)
+    ));
+    realtime
+        .subscribe_accounts()
+        .await
+        .unwrap_or_else(|error| panic!("account subscription must complete: {error}"));
+    let account =
+        AccountId::new(42).unwrap_or_else(|error| panic!("fixture account must be valid: {error}"));
+    realtime
+        .subscribe_orders(account)
+        .await
+        .unwrap_or_else(|error| panic!("order subscription must complete: {error}"));
+    let pushed = events
+        .recv()
+        .await
+        .unwrap_or_else(|| panic!("the account push must arrive"));
+    let RealtimeEvent::Invocation(invocation) = pushed else {
+        panic!("expected the account invocation, got {pushed:?}");
+    };
+    assert_eq!(invocation.target(), "GatewayUserAccount");
+    // REST session work is unaffected by the absent market hub.
+    client
+        .validate_session()
+        .await
+        .unwrap_or_else(|error| panic!("session validation must succeed: {error}"));
+
+    drop_first_tx
+        .send(())
+        .unwrap_or_else(|()| panic!("fixture drop signal must send"));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), events.recv()).await,
+        Ok(Some(RealtimeEvent::Disconnected))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(8), events.recv()).await,
+        Ok(Some(RealtimeEvent::Reconnected))
+    ));
+    realtime
+        .subscribe_accounts()
+        .await
+        .unwrap_or_else(|error| panic!("replayed subscription must complete: {error}"));
+    realtime
+        .disconnect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must disconnect: {error}"));
+    server
+        .await
+        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+
+    let uris = drain_uris(&mut uri_rx);
+    assert_eq!(uris.len(), 2, "connect and reconnect upgrades: {uris:?}");
+    for uri in &uris {
+        assert!(
+            uri.starts_with("/hubs/user"),
+            "a user-hub-only client must never upgrade the market hub: {uri}"
+        );
+        assert!(has_token(uri, "user-only-synthetic-token"));
+    }
+}
+
+fn spawn_market_replacement_server(
+    listener: TcpListener,
+    uri_tx: mpsc::UnboundedSender<String>,
+    replace_rx: oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut market, market_uri) = accept_socket(&listener).await;
+        uri_tx
+            .send(market_uri)
+            .unwrap_or_else(|_| panic!("fixture URI report must send"));
+        complete_handshake(&mut market).await;
+
+        let (mut user, user_uri) = accept_socket(&listener).await;
+        uri_tx
+            .send(user_uri)
+            .unwrap_or_else(|_| panic!("fixture URI report must send"));
+        complete_handshake(&mut user).await;
+        let user_task = tokio::spawn(async move {
+            answer_invocations_until_close(&mut user).await;
+        });
+
+        let mut replace_rx = replace_rx;
+        loop {
+            tokio::select! {
+                answered = answer_one_invocation(&mut market) => {
+                    if !answered {
+                        return;
+                    }
+                }
+                signal = &mut replace_rx => {
+                    signal.unwrap_or_else(|error| panic!("replace signal must arrive: {error}"));
+                    break;
+                }
+            }
+        }
+        // The provider keeps the replaced socket open and stops the data;
+        // the client must close the old generation itself.
+        market
+            .send(Message::Text(
+                format!(
+                    "{}{}",
+                    json!({"type": 1, "target": "GatewayMarketDataReplaced", "arguments": []}),
+                    TERMINATOR
+                )
+                .into(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("replacement notice must send: {error}"));
+        assert!(
+            wait_for_client_close(&mut market).await,
+            "the client must close the replaced market socket"
+        );
+
+        let (mut replacement, replacement_uri) = accept_socket(&listener).await;
+        uri_tx
+            .send(replacement_uri)
+            .unwrap_or_else(|_| panic!("fixture URI report must send"));
+        complete_handshake(&mut replacement).await;
+        answer_invocations_until_close(&mut replacement).await;
+        user_task
+            .await
+            .unwrap_or_else(|error| panic!("user socket task must join: {error}"));
+    })
+}
+
+#[tokio::test]
+async fn market_replacement_keeps_the_user_hub_and_rest_session_working() {
+    let http = MockServer::start_async().await;
+    let _mocks = mock_login_and_validate(&http, "replacement-synthetic-token").await;
+
+    let (listener, address) = bind_fixture_listener().await;
+    let (uri_tx, mut uri_rx) = mpsc::unbounded_channel();
+    let (replace_tx, replace_rx) = oneshot::channel();
+    let server = spawn_market_replacement_server(listener, uri_tx, replace_rx);
+
+    let client = fixture_client(&http, address);
+    authenticate_fixture(&client).await;
+    let market = client.realtime(Hub::Market);
+    let user = client.realtime(Hub::User);
+    let mut market_events = market
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("market receiver must be available once"));
+    let mut user_events = user
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("user receiver must be available once"));
+    market
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("market hub must connect: {error}"));
+    user.connect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must connect: {error}"));
+    assert!(matches!(
+        market_events.recv().await,
+        Some(RealtimeEvent::Connected)
+    ));
+    assert!(matches!(
+        user_events.recv().await,
+        Some(RealtimeEvent::Connected)
+    ));
+    user.subscribe_accounts()
+        .await
+        .unwrap_or_else(|error| panic!("account subscription must complete: {error}"));
+    let contract = ContractId::new("CON.F.US.MNQ.M26")
+        .unwrap_or_else(|error| panic!("fixture contract must be valid: {error}"));
+    market
+        .subscribe_contract_quotes(&contract)
+        .await
+        .unwrap_or_else(|error| panic!("quote subscription must complete: {error}"));
+
+    replace_tx
+        .send(())
+        .unwrap_or_else(|()| panic!("fixture replace signal must send"));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), market_events.recv()).await,
+        Ok(Some(RealtimeEvent::MarketDataReplaced))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), market_events.recv()).await,
+        Ok(Some(RealtimeEvent::Disconnected))
+    ));
+    // Replacement is not revocation: the independent user hub keeps its
+    // generation and subscriptions, and the REST session still validates.
+    assert!(user.is_connected());
+    user.subscribe_accounts()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must still answer: {error}"));
+    client
+        .validate_session()
+        .await
+        .unwrap_or_else(|error| panic!("session must still validate: {error}"));
+
+    // The other session keeps the stream across a full watchdog interval.
+    let mut uris = drain_uris(&mut uri_rx);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), uri_rx.recv())
+            .await
+            .is_err(),
+        "recovery must not take the market stream back"
+    );
+    assert!(matches!(
+        market.subscribe_contract_quotes(&contract).await,
+        Err(RealtimeError::NotConnected)
+    ));
+
+    // Only a deliberate connect takes it back.
+    market
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("an explicit connect must resume: {error}"));
+    assert!(matches!(
+        market_events.recv().await,
+        Some(RealtimeEvent::Connected)
+    ));
+    market
+        .subscribe_contract_quotes(&contract)
+        .await
+        .unwrap_or_else(|error| panic!("replayed subscription must complete: {error}"));
+    market
+        .disconnect()
+        .await
+        .unwrap_or_else(|error| panic!("market hub must disconnect: {error}"));
+    user.disconnect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must disconnect: {error}"));
+    server
+        .await
+        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+
+    uris.extend(drain_uris(&mut uri_rx));
+    assert_eq!(uris.len(), 3, "market, user, replacement market: {uris:?}");
+    assert!(uris[0].starts_with("/hubs/market"));
+    assert!(uris[1].starts_with("/hubs/user"));
+    assert!(uris[2].starts_with("/hubs/market"));
+    for uri in &uris {
+        assert!(has_token(uri, "replacement-synthetic-token"));
+    }
+}
+
+fn spawn_revocation_server(
+    listener: TcpListener,
+    uri_tx: mpsc::UnboundedSender<String>,
+    revoke_rx: oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut first, first_uri) = accept_socket(&listener).await;
+        uri_tx
+            .send(first_uri)
+            .unwrap_or_else(|_| panic!("fixture URI report must send"));
+        complete_handshake(&mut first).await;
+
+        let mut revoke_rx = revoke_rx;
+        loop {
+            tokio::select! {
+                answered = answer_one_invocation(&mut first) => {
+                    if !answered {
+                        return;
+                    }
+                }
+                signal = &mut revoke_rx => {
+                    signal.unwrap_or_else(|error| panic!("revoke signal must arrive: {error}"));
+                    break;
+                }
+            }
+        }
+        first
+            .send(Message::Text(
+                format!(
+                    "{}{}",
+                    json!({
+                        "type": 1,
+                        "target": "GatewayLogout",
+                        "arguments": ["Multiple sessions detected (synthetic)"],
+                    }),
+                    TERMINATOR
+                )
+                .into(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("revocation notice must send: {error}"));
+        first
+            .close(None)
+            .await
+            .unwrap_or_else(|error| panic!("fixture revoked socket must close: {error}"));
+
+        let (mut second, second_uri) = accept_socket(&listener).await;
+        uri_tx
+            .send(second_uri)
+            .unwrap_or_else(|_| panic!("fixture URI report must send"));
+        complete_handshake(&mut second).await;
+        answer_invocations_until_close(&mut second).await;
+    })
+}
+
+#[tokio::test]
+async fn revocation_fences_the_session_until_reauthentication() {
+    let http = MockServer::start_async().await;
+    // The login mock returns the same token text on the second login;
+    // release must therefore come from the new provider session, not
+    // from changed token bytes.
+    let _login = http
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/Auth/loginKey");
+            then.status(200).json_body(json!({
+                "success": true,
+                "errorCode": 0,
+                "token": "revocation-synthetic-token"
+            }));
+        })
+        .await;
+
+    let (listener, address) = bind_fixture_listener().await;
+    let (uri_tx, mut uri_rx) = mpsc::unbounded_channel();
+    let (revoke_tx, revoke_rx) = oneshot::channel();
+    let server = spawn_revocation_server(listener, uri_tx, revoke_rx);
+
+    let client = fixture_client(&http, address);
+    authenticate_fixture(&client).await;
+    let realtime = client.realtime(Hub::User);
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    realtime
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must connect: {error}"));
+    assert!(matches!(
+        events.recv().await,
+        Some(RealtimeEvent::Connected)
+    ));
+    let first_uri = tokio::time::timeout(Duration::from_secs(2), uri_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("the first upgrade must be reported"))
+        .unwrap_or_else(|| panic!("the first upgrade URI must arrive"));
+    assert!(first_uri.starts_with("/hubs/user"));
+    realtime
+        .subscribe_accounts()
+        .await
+        .unwrap_or_else(|error| panic!("account subscription must complete: {error}"));
+
+    revoke_tx
+        .send(())
+        .unwrap_or_else(|()| panic!("fixture revoke signal must send"));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the revocation must arrive")),
+        Some(RealtimeEvent::SessionRevoked {
+            reason: Some("Multiple sessions detected (synthetic)".to_owned())
+        })
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), events.recv()).await,
+        Ok(Some(RealtimeEvent::Disconnected))
+    ));
+    // The revoked session is refused locally, before any upgrade.
+    assert!(matches!(
+        realtime.connect().await,
+        Err(RealtimeError::SessionRevoked)
+    ));
+    // A call on the ended hub, and on one that never connected, says why.
+    assert!(matches!(
+        realtime.subscribe_accounts().await,
+        Err(RealtimeError::SessionRevoked)
+    ));
+    assert!(matches!(
+        client
+            .realtime(Hub::Market)
+            .invoke("SyntheticTarget", &[])
+            .await,
+        Err(RealtimeError::SessionRevoked)
+    ));
+    // Background recovery stays silent across a full watchdog interval:
+    // no repeated attempts with the revoked token.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), uri_rx.recv())
+            .await
+            .is_err(),
+        "no upgrade may be attempted with a token from the revoked session"
+    );
+
+    authenticate_fixture(&client).await;
+    let second_uri = tokio::time::timeout(Duration::from_secs(8), uri_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("recovery must resume after reauthentication"))
+        .unwrap_or_else(|| panic!("the recovery upgrade URI must arrive"));
+    assert!(second_uri.starts_with("/hubs/user"));
+    assert!(has_token(&second_uri, "revocation-synthetic-token"));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), events.recv()).await,
+        Ok(Some(RealtimeEvent::Reconnected))
+    ));
+    realtime
+        .subscribe_accounts()
+        .await
+        .unwrap_or_else(|error| panic!("replayed subscription must complete: {error}"));
+    realtime
+        .disconnect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must disconnect: {error}"));
+    server
+        .await
+        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+}
+
+#[tokio::test]
+async fn connection_limit_upgrade_refusal_is_typed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let http = MockServer::start_async().await;
+    let _login = http
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/Auth/loginKey");
+            then.status(200).json_body(json!({
+                "success": true,
+                "errorCode": 0,
+                "token": "rate-limited-synthetic-token"
+            }));
+        })
+        .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .unwrap_or_else(|error| panic!("fixture socket must accept: {error}"));
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream
+                .read(&mut chunk)
+                .await
+                .unwrap_or_else(|error| panic!("fixture request must read: {error}"));
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+        }
+        // The raw request line identifies the market hub without the
+        // fixture ever retaining the token-bearing query string.
+        assert!(
+            request
+                .windows(b"/hubs/market".len())
+                .any(|window| window == b"/hubs/market"),
+            "the refused upgrade must target the market hub"
+        );
+        stream
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap_or_else(|error| panic!("fixture refusal must write: {error}"));
+    });
+
+    let client = fixture_client(&http, address);
+    authenticate_fixture(&client).await;
+    let realtime = client.realtime(Hub::Market);
+    assert!(matches!(
+        realtime.connect().await,
+        Err(RealtimeError::ConnectionRateLimited)
+    ));
+    server
+        .await
+        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
 }

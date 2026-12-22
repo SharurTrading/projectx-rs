@@ -13,6 +13,39 @@ use super::error::RealtimeError;
 
 pub(super) const SIGNALR_TERMINATOR: char = '\u{001e}';
 
+/// Provider notice sent to a Market Hub connection whose market-data
+/// stream another API-key session has taken over.
+pub(super) const MARKET_DATA_REPLACED_TARGET: &str = "GatewayMarketDataReplaced";
+/// Provider notice sent when the session behind the connection is revoked.
+pub(super) const SESSION_REVOKED_TARGET: &str = "GatewayLogout";
+/// The provider's published `MarketDataSessionReplaced` subscribe code.
+pub(super) const MARKET_DATA_SESSION_REPLACED_CODE: i64 = 4;
+/// Market Hub target subscribing to contract trades.
+pub(super) const SUBSCRIBE_CONTRACT_TRADES_TARGET: &str = "SubscribeContractTrades";
+/// Market Hub target subscribing to contract quotes.
+pub(super) const SUBSCRIBE_CONTRACT_QUOTES_TARGET: &str = "SubscribeContractQuotes";
+/// Market Hub target subscribing to contract market depth.
+pub(super) const SUBSCRIBE_CONTRACT_DEPTH_TARGET: &str = "SubscribeContractMarketDepth";
+/// User Hub target subscribing to every account of the login.
+pub(super) const SUBSCRIBE_ACCOUNTS_TARGET: &str = "SubscribeAccounts";
+/// User Hub target subscribing to one account's orders.
+pub(super) const SUBSCRIBE_ORDERS_TARGET: &str = "SubscribeOrders";
+/// User Hub target subscribing to one account's positions.
+pub(super) const SUBSCRIBE_POSITIONS_TARGET: &str = "SubscribePositions";
+/// User Hub target subscribing to one account's trades.
+pub(super) const SUBSCRIBE_TRADES_TARGET: &str = "SubscribeTrades";
+/// Subscribe targets, whose numeric completion result is zero only when the
+/// provider accepted the subscription.
+pub(super) const SUBSCRIBE_TARGETS: [&str; 7] = [
+    SUBSCRIBE_CONTRACT_TRADES_TARGET,
+    SUBSCRIBE_CONTRACT_QUOTES_TARGET,
+    SUBSCRIBE_CONTRACT_DEPTH_TARGET,
+    SUBSCRIBE_ACCOUNTS_TARGET,
+    SUBSCRIBE_ORDERS_TARGET,
+    SUBSCRIBE_POSITIONS_TARGET,
+    SUBSCRIBE_TRADES_TARGET,
+];
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OutboundInvocation<'a> {
@@ -41,6 +74,22 @@ impl SignalRFrame<'_> {
             .ok_or(RealtimeError::Protocol("message type is missing"))?;
         serde_json::from_str(raw.get())
             .map_err(|_| RealtimeError::Protocol("message type was not an unsigned integer"))
+    }
+
+    /// Decodes the invocation target without interpreting the arguments,
+    /// so provider notices with an unpublished argument shape can still
+    /// be recognized by name.
+    pub(super) fn target(&self) -> Result<Option<String>, RealtimeError> {
+        self.target
+            .map(|raw| serde_json::from_str(raw.get()).map_err(RealtimeError::Decode))
+            .transpose()
+    }
+
+    /// The first argument when it is text. A notice's argument shape is
+    /// unpublished, so any other shape offers no words rather than an error.
+    pub(super) fn first_text_argument(&self) -> Option<String> {
+        let arguments: Vec<&RawValue> = serde_json::from_str(self.arguments?.get()).ok()?;
+        serde_json::from_str(arguments.first()?.get()).ok()
     }
 }
 
@@ -101,10 +150,17 @@ impl SignalRInvocation {
         if frame.message_type()? != 1 {
             return Ok(None);
         }
-        let target = frame
-            .target
-            .ok_or(RealtimeError::Protocol("invocation target is missing"))?;
-        let target = serde_json::from_str(target.get()).map_err(RealtimeError::Decode)?;
+        Self::from_frame_with_target(frame, frame.target()?)
+    }
+
+    /// Decodes a type-1 frame whose target the caller already decoded,
+    /// so the record hot path decodes the target exactly once. Callers
+    /// must pass the frame for a type-1 record.
+    pub(super) fn from_frame_with_target(
+        frame: &SignalRFrame<'_>,
+        target: Option<String>,
+    ) -> Result<Option<Self>, RealtimeError> {
+        let target = target.ok_or(RealtimeError::Protocol("invocation target is missing"))?;
         let arguments = frame
             .arguments
             .ok_or(RealtimeError::Protocol("invocation arguments are missing"))?;
@@ -229,7 +285,20 @@ pub(super) fn encode_invocation(
     Ok(Message::Text(text.into()))
 }
 
-pub(super) fn completion(value: &Value) -> Result<(&str, Result<(), ()>), RealtimeError> {
+/// How a type-3 completion frame settled its invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CompletionOutcome {
+    /// No error and no numeric result: the invocation succeeded.
+    Succeeded,
+    /// The provider sent a string `error`.
+    Rejected,
+    /// The provider returned an integer `result` code, which the
+    /// invocation's owner interprets for subscribe targets. Every other
+    /// result shape keeps the succeeded treatment.
+    NumericResult(i64),
+}
+
+pub(super) fn completion(value: &Value) -> Result<(&str, CompletionOutcome), RealtimeError> {
     let object = value
         .as_object()
         .ok_or(RealtimeError::Protocol("completion was not an object"))?;
@@ -245,12 +314,15 @@ pub(super) fn completion(value: &Value) -> Result<(&str, Result<(), ()>), Realti
             "completion contained both error and result",
         ));
     }
-    let result = match object.get("error") {
-        Some(Value::String(_)) => Err(()),
+    let outcome = match object.get("error") {
+        Some(Value::String(_)) => CompletionOutcome::Rejected,
         Some(_) => {
             return Err(RealtimeError::Protocol("completion error was not a string"));
         }
-        None => Ok(()),
+        None => match object.get("result").and_then(Value::as_i64) {
+            Some(code) => CompletionOutcome::NumericResult(code),
+            None => CompletionOutcome::Succeeded,
+        },
     };
-    Ok((invocation_id, result))
+    Ok((invocation_id, outcome))
 }

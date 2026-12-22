@@ -11,7 +11,9 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::ContractId;
 
 use super::error::RealtimeError;
-use super::invocation::{SIGNALR_TERMINATOR, SignalRInvocation, completion, encode_invocation};
+use super::invocation::{
+    CompletionOutcome, SIGNALR_TERMINATOR, SignalRInvocation, completion, encode_invocation,
+};
 use super::socket::{
     WEBSOCKET_READ_BUFFER_SIZE, WEBSOCKET_WRITE_BUFFER_SIZE, validate_handshake,
     validate_websocket_upgrade, websocket_accept, websocket_config, websocket_key,
@@ -120,17 +122,22 @@ fn completion_requires_an_unambiguous_protocol_shape() {
     assert_eq!(
         completion(&json!({"type": 3, "invocationId": "1"}))
             .unwrap_or_else(|error| panic!("void completion must decode: {error}")),
-        ("1", Ok(()))
+        ("1", CompletionOutcome::Succeeded)
     );
     assert_eq!(
         completion(&json!({"type": 3, "invocationId": "1", "result": 42}))
             .unwrap_or_else(|error| panic!("result completion must decode: {error}")),
-        ("1", Ok(()))
+        ("1", CompletionOutcome::NumericResult(42))
+    );
+    assert_eq!(
+        completion(&json!({"type": 3, "invocationId": "1", "result": "accepted"}))
+            .unwrap_or_else(|error| panic!("text result completion must decode: {error}")),
+        ("1", CompletionOutcome::Succeeded)
     );
     assert_eq!(
         completion(&json!({"type": 3, "invocationId": "1", "error": "rejected"}))
             .unwrap_or_else(|error| panic!("error completion must decode: {error}")),
-        ("1", Err(()))
+        ("1", CompletionOutcome::Rejected)
     );
 }
 
@@ -228,6 +235,18 @@ fn websocket_upgrade_validation_rejects_untrusted_responses() {
             Err(RealtimeError::Transport)
         ));
     }
+
+    // The documented connection-limit refusal stays distinguishable from
+    // an untrusted or malformed upgrade response.
+    assert!(matches!(
+        validate_websocket_upgrade(
+            StatusCode::TOO_MANY_REQUESTS,
+            Version::HTTP_11,
+            &valid,
+            &expected_accept,
+        ),
+        Err(RealtimeError::ConnectionRateLimited)
+    ));
 }
 
 #[test]

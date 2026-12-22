@@ -16,11 +16,25 @@ use secrecy::{ExposeSecret, SecretString};
 pub(crate) struct TokenSnapshot {
     token: SecretString,
     revision: u128,
+    session: u128,
 }
 
 /// Opaque identity for one installed bearer-token revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TokenRevision(u128);
+
+/// Identity of one provider session: a full authentication and every
+/// validation rotation descended from it. Distinct from
+/// [`TokenRevision`], which changes on rotation within the session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TokenSession(u128);
+
+impl TokenSession {
+    #[cfg(test)]
+    pub(crate) const fn new(raw: u128) -> Self {
+        Self(raw)
+    }
+}
 
 impl TokenSnapshot {
     pub(crate) fn expose(&self) -> &str {
@@ -30,6 +44,10 @@ impl TokenSnapshot {
     pub(crate) const fn revision(&self) -> TokenRevision {
         TokenRevision(self.revision)
     }
+
+    pub(crate) const fn session(&self) -> TokenSession {
+        TokenSession(self.session)
+    }
 }
 
 impl fmt::Debug for TokenSnapshot {
@@ -38,6 +56,7 @@ impl fmt::Debug for TokenSnapshot {
             .debug_struct("TokenSnapshot")
             .field("token", &"[REDACTED]")
             .field("revision", &self.revision)
+            .field("session", &self.session)
             .finish()
     }
 }
@@ -46,8 +65,16 @@ impl fmt::Debug for TokenSnapshot {
 struct TokenState {
     token: Option<SecretString>,
     revision: u128,
+    // Advances only when a full authentication installs a token, so
+    // every bearer of one provider session (rotations included) shares
+    // the identity while a fresh login never does.
+    session: u128,
     authentications_in_flight: u128,
     pending_update: Option<PendingUpdate>,
+    // Real-time admission state only: the provider session the venue
+    // revoked. It never edits or clears the token; the HTTP session
+    // stays the sole token writer.
+    realtime_revoked_session: Option<u128>,
 }
 
 #[derive(Debug)]
@@ -91,7 +118,12 @@ impl AuthenticationAttempt {
         if committed {
             state.token = Some(token);
             state.revision = state.revision.wrapping_add(1);
+            state.session = state.session.wrapping_add(1);
             state.pending_update = None;
+            // A full authentication starts a new provider session, so a
+            // revocation marker for the superseded session no longer
+            // fences real-time admission.
+            state.realtime_revoked_session = None;
         }
         state.authentications_in_flight = state.authentications_in_flight.saturating_sub(1);
         apply_pending_update(&mut state);
@@ -149,6 +181,7 @@ impl TokenStore {
         state.token.as_ref().map(|token| TokenSnapshot {
             token: token.clone(),
             revision: state.revision,
+            session: state.session,
         })
     }
 
@@ -196,6 +229,7 @@ impl TokenStore {
             state.token = None;
             state.revision = state.revision.wrapping_add(1);
             state.pending_update = None;
+            state.realtime_revoked_session = None;
             UpdateOutcome::Applied
         } else if state.pending_update.is_none() {
             state.pending_update = Some(PendingUpdate::Invalidate {
@@ -205,6 +239,25 @@ impl TokenStore {
         } else {
             UpdateOutcome::Stale
         }
+    }
+
+    /// Records that the provider revoked `session`.
+    ///
+    /// This fences real-time connection admission only. The token value
+    /// and revision are untouched, so REST handling — including its own
+    /// 401 invalidation — is unchanged. A late notice for a superseded
+    /// session changes nothing: no hub can connect with its tokens any
+    /// more, and it must not displace the current session's own fence.
+    pub(crate) fn mark_realtime_session_revoked(&self, session: TokenSession) {
+        let mut state = self.state.lock();
+        if state.session == session.0 {
+            state.realtime_revoked_session = Some(session.0);
+        }
+    }
+
+    /// Returns whether real-time admission is fenced for `session`.
+    pub(crate) fn realtime_session_revoked(&self, session: TokenSession) -> bool {
+        self.state.lock().realtime_revoked_session == Some(session.0)
     }
 
     pub(crate) fn is_authenticated(&self) -> bool {
@@ -240,6 +293,7 @@ fn apply_pending_update(state: &mut TokenState) {
         PendingUpdate::Invalidate { basis_revision } if basis_revision == state.revision => {
             state.token = None;
             state.revision = state.revision.wrapping_add(1);
+            state.realtime_revoked_session = None;
         }
         PendingUpdate::Rotate(rotation) if rotation.basis_revision == state.revision => {
             state.token = Some(rotation.token);
@@ -580,6 +634,99 @@ mod tests {
                 .map(TokenSnapshot::expose),
             Some("reauthenticated-token")
         );
+    }
+
+    #[test]
+    fn realtime_revocation_fences_one_session_without_touching_the_token() {
+        let store = Arc::new(TokenStore::default());
+        assert!(
+            store
+                .begin_authentication()
+                .commit(SecretString::from("initial-token"))
+        );
+        let snapshot = store
+            .versioned_snapshot()
+            .unwrap_or_else(|| panic!("fixture token must exist"));
+
+        store.mark_realtime_session_revoked(snapshot.session());
+
+        assert!(store.realtime_session_revoked(snapshot.session()));
+        // The marker is admission state, not a token write: REST readers
+        // keep the same session and the same revision.
+        assert!(store.is_authenticated());
+        assert_eq!(
+            store
+                .versioned_snapshot()
+                .as_ref()
+                .map(TokenSnapshot::expose),
+            Some("initial-token")
+        );
+        assert_eq!(
+            store.versioned_snapshot().map(|current| current.revision()),
+            Some(snapshot.revision())
+        );
+    }
+
+    #[test]
+    fn realtime_revocation_covers_rotation_but_not_reauthentication() {
+        let store = Arc::new(TokenStore::default());
+        assert!(
+            store
+                .begin_authentication()
+                .commit(SecretString::from("initial-token"))
+        );
+        let initial = store
+            .versioned_snapshot()
+            .unwrap_or_else(|| panic!("fixture token must exist"));
+
+        // Rotation happens before the notice is recorded: the rotated
+        // bearer belongs to the same revoked session and stays fenced.
+        assert_eq!(
+            store.rotate_if_current(&initial, SecretString::from("rotated-token")),
+            UpdateOutcome::Applied
+        );
+        let rotated = store
+            .versioned_snapshot()
+            .unwrap_or_else(|| panic!("rotated token must exist"));
+        assert_eq!(rotated.session(), initial.session());
+        store.mark_realtime_session_revoked(initial.session());
+        assert!(store.realtime_session_revoked(rotated.session()));
+
+        // A full authentication starts a new session and clears the fence.
+        assert!(
+            store
+                .begin_authentication()
+                .commit(SecretString::from("reauthenticated-token"))
+        );
+        let reauthenticated = store
+            .versioned_snapshot()
+            .unwrap_or_else(|| panic!("reauthenticated token must exist"));
+        assert_ne!(reauthenticated.session(), initial.session());
+        assert!(!store.realtime_session_revoked(reauthenticated.session()));
+    }
+
+    #[test]
+    fn a_late_revocation_of_an_older_session_keeps_the_newer_one_fenced() {
+        let store = Arc::new(TokenStore::default());
+        let mut sessions = Vec::new();
+        for token in ["first-token", "second-token"] {
+            assert!(
+                store
+                    .begin_authentication()
+                    .commit(SecretString::from(token))
+            );
+            sessions.push(
+                store
+                    .versioned_snapshot()
+                    .unwrap_or_else(|| panic!("fixture token must exist"))
+                    .session(),
+            );
+        }
+
+        store.mark_realtime_session_revoked(sessions[1]);
+        store.mark_realtime_session_revoked(sessions[0]);
+
+        assert!(store.realtime_session_revoked(sessions[1]));
     }
 
     #[test]
