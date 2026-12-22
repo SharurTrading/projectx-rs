@@ -8,6 +8,60 @@ SPDX-License-Identifier: MIT-0
 All notable changes will be documented here. This project follows Semantic Versioning after its
 first public release.
 
+## [10.0.0] - 2026-12-22
+
+### Breaking changes
+
+- `GatewayLogout` no longer arrives as `RealtimeEvent::Invocation`. On either hub it is now
+  `RealtimeEvent::SessionRevoked { reason }`, where `reason` is the provider's own text when it
+  sends any, and the generation ends. A consumer that matches the invocation target still
+  compiles but stops seeing logouts, so move that handling to the new event
+  ([#154](https://github.com/SharurTrading/projectx-rs/issues/154),
+  [#157](https://github.com/SharurTrading/projectx-rs/pull/157)).
+- A revoked session is fenced: no hub sharing the `Client` session connects or reconnects with its
+  tokens, validation rotations included, until a full `authenticate()`. `connect`, and an
+  invocation the revocation cut off, return `RealtimeError::SessionRevoked`
+  ([#157](https://github.com/SharurTrading/projectx-rs/pull/157)).
+- A subscribe call the provider answers with a nonzero result returns
+  `RealtimeError::SubscriptionRefused { target, code }`. It was reported as success, so an unknown
+  or expired contract, or an account of another login, looked subscribed while no rows could
+  arrive. Check how your subscription replay treats a refusal that will not change
+  ([#157](https://github.com/SharurTrading/projectx-rs/pull/157)).
+- A market hub whose stream another API-key session takes over ends and stays down.
+  `GatewayMarketDataReplaced` becomes `RealtimeEvent::MarketDataReplaced`, and a subscribe answered
+  with code `4` returns `RealtimeError::MarketDataSessionReplaced`. Neither reconnects by itself,
+  because two recovering clients would swap the stream every few seconds. Call `connect` again to
+  take it back. The login, the user hub and REST are unaffected
+  ([#157](https://github.com/SharurTrading/projectx-rs/pull/157)).
+
+### Added
+
+- `RealtimeError::ConnectionRateLimited` for an HTTP 429 answer to a WebSocket upgrade, which was a
+  generic `Transport` error ([#157](https://github.com/SharurTrading/projectx-rs/pull/157)).
+- Document that the market hub is optional: each `Client::realtime` call owns exactly one hub, and
+  connecting one never opens the other. The new `user_hub_only` example runs accounts and
+  execution without live market data
+  ([#157](https://github.com/SharurTrading/projectx-rs/pull/157)).
+- Record in the behaviour guide the takeover, logout and subscribe-result wire shapes captured on
+  a practice account ([#157](https://github.com/SharurTrading/projectx-rs/pull/157)).
+
+### Changed
+
+- Update the locked `serde_json` from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650, both in parsing untrusted JSON, and `pin-project-lite` from the yanked 0.2.17
+  to 0.2.19 through [#149](https://github.com/SharurTrading/projectx-rs/pull/149). The manifest
+  floor for `serde_json` is now 1.0.157, so a consumer cannot resolve an affected release through
+  this crate.
+- Update the locked `jiff` from 1.0.3 to 1.1.1, `rand` from 0.10.4 to 0.10.5 and `serde` from
+  1.0.229 to 1.0.230 through [#148](https://github.com/SharurTrading/projectx-rs/pull/148) and
+  [#153](https://github.com/SharurTrading/projectx-rs/pull/153).
+- Update the locked `httpdate` from 1.0.3 to 1.0.4 and `tokio` from 1.54.1 to 1.54.2 through
+  [#155](https://github.com/SharurTrading/projectx-rs/pull/155).
+- Refresh the CI action pins: `taiki-e/install-action` to v2.91.3 through
+  [#147](https://github.com/SharurTrading/projectx-rs/pull/147) and
+  [#151](https://github.com/SharurTrading/projectx-rs/pull/151), and `dtolnay/rust-toolchain`
+  through [#152](https://github.com/SharurTrading/projectx-rs/pull/152).
+
 ## [9.0.0] - 2026-11-29
 
 ### Breaking changes
@@ -590,6 +644,7 @@ frames still report loss on either hub. No live-provider completeness guarantee 
   doctests, package verification, locked dependency policy, and full-history secret scanning; pin
   every third-party GitHub Action to an immutable commit.
 
+[10.0.0]: https://github.com/SharurTrading/projectx-rs/compare/v9.0.0...v10.0.0
 [9.0.0]: https://github.com/SharurTrading/projectx-rs/compare/v8.1.0...v9.0.0
 [8.1.0]: https://github.com/SharurTrading/projectx-rs/compare/v8.0.0...v8.1.0
 [8.0.0]: https://github.com/SharurTrading/projectx-rs/compare/v7.0.2...v8.0.0
