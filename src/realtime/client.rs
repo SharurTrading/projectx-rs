@@ -24,6 +24,7 @@ use super::event::Hub;
 use super::event_flow::{EventFlow, RealtimeEventReceiver, RealtimeGeneration};
 use super::lifecycle::{Lifecycle, RealtimeInner};
 use super::session_handle::RealtimeSession;
+use super::token_refusal::TokenRefusal;
 
 /// `SignalR`-over-WebSocket client for one `ProjectX` hub.
 ///
@@ -54,6 +55,7 @@ impl RealtimeClient {
                 lifecycle: ParkingMutex::new(Lifecycle::Disconnected),
                 lifecycle_changed: Notify::new(),
                 generation_token_session: ParkingMutex::new(None),
+                refused_token: ParkingMutex::new(TokenRefusal::default()),
                 generation: AtomicU64::new(0),
                 reconnect_enabled: AtomicBool::new(false),
                 owner_cancel: CancellationToken::new(),
@@ -84,6 +86,7 @@ impl RealtimeClient {
     ///
     /// Returns an error when authentication, URL construction, WebSocket
     /// upgrade, or the `SignalR` handshake fails.
+    /// [`RealtimeError::AuthTokenRefused`] means the hub refused the token.
     pub async fn connect(&self) -> Result<(), RealtimeError> {
         self.inner.connect_once(false).await
     }
@@ -107,8 +110,9 @@ impl RealtimeClient {
     /// Captures the current socket for generation-scoped subscription admission.
     ///
     /// # Errors
-    /// Returns [`RealtimeError::NotConnected`] unless a socket is ready, or
-    /// [`RealtimeError::SessionRevoked`] when the provider revoked the session.
+    /// Returns [`RealtimeError::NotConnected`] unless a socket is ready,
+    /// [`RealtimeError::SessionRevoked`] when the provider revoked the session,
+    /// or [`RealtimeError::AuthTokenRefused`] when this hub refused the token.
     pub fn session(&self) -> Result<RealtimeSession, RealtimeError> {
         let lifecycle = self.inner.lifecycle.lock();
         let Lifecycle::Connected(session) = &*lifecycle else {

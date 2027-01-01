@@ -46,6 +46,13 @@ they extend the earlier recordings rather than proving a complete history.
   client does not log in again for you. A hub whose socket ends meanwhile
   logs one warning and makes no attempt until you log in again; then it
   reconnects by itself.
+- Client: a token a hub refuses with HTTP 401 stays in place for REST. That
+  hub sends `RealtimeEvent::AuthTokenRefused` once. Log in again: recovery
+  then uses the new token within about five seconds. Until there is one, it
+  tries the refused token again after about 5, 10, 20 and 40 seconds, then
+  about every 60 seconds, in case the refusal was temporary. `connect()`
+  asks at once. If `connect()` returns the refusal first, no event follows
+  for it, so log in on that error too.
 
 Client: REST logout and realtime disconnection are separate operations.
 Await each owned hub's disconnect outcome and the REST logout outcome before
@@ -124,7 +131,8 @@ rows for the accounts you subscribe.
   from elsewhere or the venue web platform is in use alongside.
 
 - Client: when a socket fails, the client reconnects about every five
-  seconds for as long as you have asked it to stay connected.
+  seconds for as long as you have asked it to stay connected. It tries a
+  token the hub refused with HTTP 401 less often (see "Login and tokens").
 - Client: it keeps no subscriptions. After `RealtimeEvent::Reconnected`,
   send every subscription again.
 - Observed: rows missed while a hub was down are not replayed. Two
@@ -201,6 +209,12 @@ never as one of the others.
 - An HTTP 429 at WebSocket upgrade fails the connect with
   `RealtimeError::ConnectionRateLimited`. Close market connections
   you no longer use and connect again.
+- An HTTP 401 at WebSocket upgrade fails the connect with
+  `RealtimeError::AuthTokenRefused`. Log in again, then connect. When
+  background recovery gets the 401, it arrives as
+  `RealtimeEvent::AuthTokenRefused`; log in again and the hub reconnects
+  by itself. Recovery keeps trying the refused token too, less and less
+  often.
 
 Observed (practice account, 2026-12-22), since the venue publishes none
 of these shapes:
@@ -239,6 +253,18 @@ that user elsewhere were not ruled out. They do not show whether the venue
 counts open connections, the rate of new ones, or the address.
 
 Unverified: whether open connections carry on undisturbed after a refusal.
+
+Observed (2027-01-01, market closed), one upgrade to each hub with a made-up
+token:
+
+- The Market Hub refused the upgrade with HTTP 401.
+- The User Hub accepted the upgrade and the SignalR handshake, then sent a
+  type-7 record with no error and a normal close, all within 0.2 seconds.
+
+Unverified: whether a token that was valid and has expired gets the same
+answers. From reading the client, the User Hub's answer would show up as a
+connection and then a disconnection, repeated by recovery
+([#166](https://github.com/SharurTrading/projectx-rs/issues/166)).
 
 Historical observations (recorded before the documented contract
 above; they describe those sessions, not current permission):
@@ -739,7 +765,12 @@ A short checklist from what we learned:
     snapshot.
 14. Treat `RealtimeEvent::SessionRevoked` (the venue's `GatewayLogout`)
     as the end of the session: log in again before reconnecting, and do
-    not expect the client to retry with the revoked token.
+    not expect the client to retry with the revoked token. Log in again on
+    `RealtimeEvent::AuthTokenRefused` too, although the client does keep
+    trying that token slowly. The event is not repeated while the hub keeps
+    refusing it, so delay a login rather than skip it, and retry one that
+    fails. Do limit how often you log in: a hub that refuses the new token
+    too sends the event again.
 15. Treat `RealtimeEvent::MarketDataReplaced` as a market-stream
     ownership decision, not a logout. The market client stays down until
     you connect it again; the user hub and REST keep working regardless.

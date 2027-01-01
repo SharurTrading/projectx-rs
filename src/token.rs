@@ -261,8 +261,14 @@ impl TokenStore {
     }
 
     pub(crate) fn is_authenticated(&self) -> bool {
+        self.current_revision().is_some()
+    }
+
+    /// Returns the identity of the usable token, if there is one.
+    pub(crate) fn current_revision(&self) -> Option<TokenRevision> {
         let state = self.state.lock();
-        state.token.is_some() && !has_pending_update(&state)
+        (state.token.is_some() && !has_pending_update(&state))
+            .then_some(TokenRevision(state.revision))
     }
 
     pub(crate) fn has_viable_session_or_authentication(&self) -> bool {

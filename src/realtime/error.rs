@@ -53,6 +53,21 @@ pub enum RealtimeError {
     /// is carried here.
     #[error("provider refused the real-time WebSocket upgrade with HTTP 429 (connection limit)")]
     ConnectionRateLimited,
+    /// The hub refused the bearer token with HTTP 401 at the WebSocket
+    /// upgrade. Nothing was negotiated. Authenticate again through the
+    /// REST client, then connect. Background recovery of an established
+    /// session reports the refusal once as
+    /// [`RealtimeEvent::AuthTokenRefused`](crate::RealtimeEvent::AuthTokenRefused)
+    /// and keeps trying, less and less often. It does not report a refusal
+    /// that `connect` has already returned. An explicit `connect` that
+    /// returns this starts no recovery: unless recovery was already running,
+    /// call `connect` again after authenticating. A call that needs a socket
+    /// returns this while the hub is down and the refused token is still the
+    /// current one.
+    #[error(
+        "the hub refused the bearer token with HTTP 401; authenticate again before reconnecting"
+    )]
+    AuthTokenRefused,
     /// The provider revoked the session behind the current token
     /// (its `GatewayLogout` notice), so connecting with any token from
     /// that session — validation rotations included — is refused
