@@ -59,9 +59,13 @@ async fn probe_connection_limit(
         .authenticate()
         .await
         .map_err(|error| format!("authentication failed: {error}"))?;
-    // The client exposes no token, so the raw request needs its own login.
+    // The client exposes no token, so the raw request needs its own login. It
+    // must match the client's real-time transport: the hub host prefers HTTP/2,
+    // which drops the upgrade headers and is answered with HTTP 400.
     let http = reqwest::Client::builder()
         .no_proxy()
+        .retry(reqwest::retry::never())
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_TIMEOUT)
         .build()

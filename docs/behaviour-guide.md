@@ -220,8 +220,19 @@ of these shapes:
   unknown contract or an account of another login, and `2` for an
   expired contract. An unsubscribe completes with `"result":null`.
 
-Unverified: any `Retry-After` on the connection-limit 429, tracked in
-[#156](https://github.com/SharurTrading/projectx-rs/issues/156).
+Observed (one TopstepX user, 2027-01-01, market closed), for the connection
+limit:
+
+- Five market connections opened and stayed open. The sixth upgrade was
+  refused with HTTP 429, in both of two runs. The venue does not publish the
+  number, and sessions of that user on other machines were not ruled out, so
+  do not build on five.
+- The 429 carried no `Retry-After`. Its headers were `date`,
+  `content-length`, `connection` and `server`.
+- An upgrade with a second login of the same user was refused as well, which
+  fits the documented limit per user rather than per login.
+- The refusal did not disturb the five open connections. About 90 seconds
+  after they were closed, five could be opened again.
 
 Historical observations (recorded before the documented contract
 above; they describe those sessions, not current permission):
@@ -746,6 +757,6 @@ These are limits of the venue or of our evidence, not promises.
 | Bracket legs after another way of going flat | Not seen |
 | Service after `GatewayLogout` | Revocation documented 2026-12-21; continued service not stated |
 | Notice payloads and subscribe result codes | Not published; observed 2026-12-22 (see [When the venue ends your session](#when-the-venue-ends-your-session)) |
-| Connection-limit 429 response | Documented, not observed; [#156](https://github.com/SharurTrading/projectx-rs/issues/156) |
+| Market connection limit per user | Number not published; five observed 2027-01-01, with no `Retry-After` on the 429 (see [When the venue ends your session](#when-the-venue-ends-your-session)) |
 | Copier follower rejection | Reported, not observed |
 | History with `BarUnit::Tick` | Not tested |
