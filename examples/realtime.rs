@@ -40,6 +40,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // trying the same token, in case the refusal was temporary.
                 tracing::warn!("the hub refused the login");
             }
+            RealtimeEvent::ClosedAfterHandshake => {
+                // The hub accepts connections and closes them straight away.
+                // Recovery keeps trying and sends `Reconnected` when one lasts.
+                tracing::warn!("the hub cannot be used for now");
+            }
             RealtimeEvent::MarketDataReplaced | RealtimeEvent::SessionRevoked { .. } => {
                 // Neither reconnects by itself: another session holds the
                 // stream, or the provider ended the login.

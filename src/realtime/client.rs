@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{AccountId, ContractId, Endpoints, token::TokenStore};
 
 use super::config::RealtimeConfig;
+use super::early_close::EarlyClose;
 use super::error::RealtimeError;
 use super::event::Hub;
 use super::event_flow::{EventFlow, RealtimeEventReceiver, RealtimeGeneration};
@@ -56,6 +57,7 @@ impl RealtimeClient {
                 lifecycle_changed: Notify::new(),
                 generation_token_session: ParkingMutex::new(None),
                 refused_token: ParkingMutex::new(TokenRefusal::default()),
+                early_close: ParkingMutex::new(EarlyClose::default()),
                 generation: AtomicU64::new(0),
                 reconnect_enabled: AtomicBool::new(false),
                 owner_cancel: CancellationToken::new(),
@@ -82,16 +84,27 @@ impl RealtimeClient {
 
     /// Connects and validates the `SignalR` handshake.
     ///
+    /// After a connection that ended within two seconds of being ready without
+    /// data from the hub, this also waits up to two seconds for the new one to
+    /// last, so allow for that in a timeout of your own.
+    ///
     /// # Errors
     ///
     /// Returns an error when authentication, URL construction, WebSocket
     /// upgrade, or the `SignalR` handshake fails.
     /// [`RealtimeError::AuthTokenRefused`] means the hub refused the token.
+    /// [`RealtimeError::ClosedAfterHandshake`] means the hub closed this
+    /// connection straight after the handshake, like the one before it. No
+    /// error starts background recovery: unless it was already running, call
+    /// this again. While recovery is connecting, this returns
+    /// [`RealtimeError::AlreadyConnected`].
     pub async fn connect(&self) -> Result<(), RealtimeError> {
         self.inner.connect_once(false).await
     }
 
     /// Gracefully disconnects and stops background tasks.
+    ///
+    /// A connection that is still being set up is dropped without a close frame.
     ///
     /// # Errors
     ///
@@ -101,7 +114,7 @@ impl RealtimeClient {
         self.inner.disconnect().await
     }
 
-    /// Returns whether the latest connection completed its `SignalR` handshake.
+    /// Returns whether a connection is ready for use.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.inner.is_connected()

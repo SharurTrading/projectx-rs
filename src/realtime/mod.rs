@@ -5,6 +5,7 @@
 
 mod client;
 mod config;
+mod early_close;
 mod error;
 mod event;
 mod event_flow;
@@ -16,6 +17,8 @@ mod token_refusal;
 
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod early_close_tests;
 #[cfg(test)]
 mod event_flow_tests;
 #[cfg(test)]

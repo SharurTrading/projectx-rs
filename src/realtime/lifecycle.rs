@@ -19,7 +19,10 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
 };
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Error as TungsteniteError, Message},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -28,6 +31,7 @@ use crate::{
 };
 
 use super::config::RealtimeConfig;
+use super::early_close::{EarlyClose, settle};
 use super::error::RealtimeError;
 use super::event::{Hub, RealtimeEvent};
 use super::event_flow::{
@@ -71,6 +75,7 @@ pub(super) struct RealtimeInner {
     // from this record even if teardown has already begun.
     pub(super) generation_token_session: ParkingMutex<Option<(u64, TokenSession)>>,
     pub(super) refused_token: ParkingMutex<TokenRefusal>,
+    pub(super) early_close: ParkingMutex<EarlyClose>,
     pub(super) generation: AtomicU64,
     pub(super) reconnect_enabled: AtomicBool,
     pub(super) owner_cancel: CancellationToken,
@@ -267,38 +272,9 @@ impl RealtimeInner {
         }
         let mut claim = self.begin_connect(reconnecting)?;
         let (url, lineage, revision) = self.connection_url()?;
-        let upgraded = tokio::select! {
-            () = claim.cancellation.cancelled() => {
-                return Err(RealtimeError::ConnectionCancelled);
-            }
-            result = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                upgrade_websocket(&self.http, url),
-            ) => {
-                match result {
-                    Ok(result) => result,
-                    Err(_) => return Err(RealtimeError::ConnectionTimedOut),
-                }
-            }
-        };
-        match &upgraded {
-            Ok(_) => self.refused_token.lock().clear(),
-            Err(RealtimeError::AuthTokenRefused) => {
-                let first = self.refused_token.lock().record(revision, reconnecting);
-                // An explicit connect returns the refusal to its caller.
-                // Background recovery has no caller to return it to. A token
-                // that arrived during the attempt has yet to be refused.
-                let superseded = self
-                    .token
-                    .current_revision()
-                    .is_some_and(|current| current != revision);
-                if reconnecting && first && !superseded {
-                    self.publish_refused_token(claim.generation)?;
-                }
-            }
-            Err(_) => {}
-        }
-        let mut stream = upgraded?;
+        let mut stream = self
+            .open_socket(&claim, url, revision, reconnecting)
+            .await?;
         let handshake_tail = tokio::select! {
             () = claim.cancellation.cancelled() => {
                 return Err(RealtimeError::ConnectionCancelled);
@@ -309,6 +285,22 @@ impl RealtimeInner {
                     Err(_) => return Err(RealtimeError::Handshake("response timed out")),
                 }
             }
+        };
+        // Once a connection has ended straight after its handshake, the next
+        // one is announced only after it has lasted, so a hub that closes every
+        // connection does not look like one that keeps coming back.
+        let suspected = self.early_close.lock().is_suspected();
+        let received = if suspected {
+            self.await_settled(
+                &claim,
+                &mut stream,
+                handshake_tail.as_deref(),
+                revision,
+                reconnecting,
+            )
+            .await?
+        } else {
+            None
         };
 
         let start = CancellationToken::new();
@@ -321,6 +313,7 @@ impl RealtimeInner {
             claim.generation,
             || {
                 let (write, read) = stream.split();
+                let read = futures_util::stream::iter(received.map(Ok)).chain(read);
                 let (writer, writer_rx) = mpsc::channel(self.config.writer_capacity);
                 let cancellation = claim.cancellation.child_token();
                 let writer_task = tokio::spawn(run_writer(
@@ -352,10 +345,106 @@ impl RealtimeInner {
             },
             event,
         )?;
+        // A connection that settled first has already lasted. The reader has not
+        // started, so the end cannot be seen before this.
+        if !suspected {
+            self.early_close.lock().connection_ready(claim.generation);
+        }
         start.cancel();
         self.start_watchdog();
         claim.complete();
         Ok(())
+    }
+
+    async fn open_socket(
+        &self,
+        claim: &ConnectClaim,
+        url: url::Url,
+        revision: TokenRevision,
+        reconnecting: bool,
+    ) -> Result<WebSocketStream<reqwest::Upgraded>, RealtimeError> {
+        let upgraded = tokio::select! {
+            () = claim.cancellation.cancelled() => {
+                return Err(RealtimeError::ConnectionCancelled);
+            }
+            result = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                upgrade_websocket(&self.http, url),
+            ) => {
+                match result {
+                    Ok(result) => result,
+                    Err(_) => return Err(RealtimeError::ConnectionTimedOut),
+                }
+            }
+        };
+        match &upgraded {
+            Ok(_) => self.refused_token.lock().clear(),
+            Err(RealtimeError::AuthTokenRefused) => {
+                let first = self.refused_token.lock().record(revision, reconnecting);
+                if reconnecting && first {
+                    self.report_turned_away(
+                        claim.generation,
+                        revision,
+                        RealtimeEvent::AuthTokenRefused,
+                    )?;
+                }
+            }
+            Err(_) => {}
+        }
+        upgraded
+    }
+
+    async fn await_settled<S>(
+        &self,
+        claim: &ConnectClaim,
+        stream: &mut S,
+        handshake_tail: Option<&str>,
+        revision: TokenRevision,
+        reconnecting: bool,
+    ) -> Result<Option<Message>, RealtimeError>
+    where
+        S: futures_util::Stream<Item = Result<Message, TungsteniteError>> + Unpin,
+    {
+        let settled = tokio::select! {
+            () = claim.cancellation.cancelled() => {
+                return Err(RealtimeError::ConnectionCancelled);
+            }
+            result = settle(stream, handshake_tail) => result,
+        };
+        match &settled {
+            Ok(_) => self.early_close.lock().connection_settled(),
+            Err(RealtimeError::ClosedAfterHandshake) => {
+                let news = self.early_close.lock().connection_unsettled(revision);
+                if reconnecting && news {
+                    self.report_turned_away(
+                        claim.generation,
+                        revision,
+                        RealtimeEvent::ClosedAfterHandshake,
+                    )?;
+                }
+            }
+            Err(_) => {}
+        }
+        settled
+    }
+
+    // An explicit connect returns the failure to its caller. Background
+    // recovery has no caller to return it to. A token that arrived during the
+    // attempt has yet to be turned away.
+    fn report_turned_away(
+        &self,
+        generation: u64,
+        revision: TokenRevision,
+        event: RealtimeEvent,
+    ) -> Result<(), RealtimeError> {
+        let superseded = self
+            .token
+            .current_revision()
+            .is_some_and(|current| current != revision);
+        if superseded {
+            return Ok(());
+        }
+        self.publish_failed_attempt(generation, event)
     }
 
     pub(super) fn install_ready<F>(
@@ -400,11 +489,15 @@ impl RealtimeInner {
         }
     }
 
-    // No socket existed, so the generation carries this one event and no
+    // No socket was announced, so the generation carries this one event and no
     // `Disconnected` follows. The lifecycle guard keeps a disconnect that has
     // already begun from being followed by a late report. The attempt ends
     // under the same guard, so a caller that reacts at once can connect.
-    pub(super) fn publish_refused_token(&self, generation: u64) -> Result<(), RealtimeError> {
+    pub(super) fn publish_failed_attempt(
+        &self,
+        generation: u64,
+        event: RealtimeEvent,
+    ) -> Result<(), RealtimeError> {
         let mut lifecycle = self.lifecycle.lock();
         let is_current = matches!(
             &*lifecycle,
@@ -417,7 +510,7 @@ impl RealtimeInner {
             return Err(RealtimeError::ConnectionCancelled);
         }
         self.event_flow.start_generation(generation)?;
-        let published = self.publish(generation, RealtimeEvent::AuthTokenRefused);
+        let published = self.publish(generation, event);
         self.event_flow.finish_generation(generation);
         *lifecycle = Lifecycle::Disconnected;
         drop(lifecycle);
@@ -567,6 +660,7 @@ impl RealtimeInner {
                     close_failed: Arc::clone(&session.close_failed),
                 };
                 drop(lifecycle);
+                self.early_close.lock().connection_ended(generation);
                 self.retire_session(session, false);
             }
             Lifecycle::Connecting {
@@ -670,7 +764,7 @@ impl RealtimeInner {
         }));
     }
 
-    fn stop_watchdog(&self) {
+    pub(super) fn stop_watchdog(&self) {
         if let Some(task) = self.watchdog_task.lock().take() {
             task.abort();
         }
@@ -823,6 +917,7 @@ impl RealtimeInner {
         text: &str,
     ) -> Result<ProcessOutcome, RealtimeError> {
         self.ensure_event_receiver()?;
+        self.early_close.lock().frame_received(generation, text);
         let mut records = text.split(SIGNALR_TERMINATOR).enumerate().peekable();
         // A coalesced frame must not monopolize a current-thread executor.
         // This is a scheduling quantum, not a record or queue limit.

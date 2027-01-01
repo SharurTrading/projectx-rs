@@ -133,6 +133,15 @@ rows for the accounts you subscribe.
 - Client: when a socket fails, the client reconnects about every five
   seconds for as long as you have asked it to stay connected. It tries a
   token the hub refused with HTTP 401 less often (see "Login and tokens").
+- Client: after a connection that ended within two seconds of being ready
+  without data from the hub, the next one is announced only once it has lasted
+  two seconds or carried data. If the hub closes that one too, you get
+  `RealtimeEvent::ClosedAfterHandshake` once, instead of `Reconnected` and
+  `Disconnected` each time. The client keeps trying every five seconds and
+  sends `Reconnected` when a connection lasts. `connect()` returns
+  `RealtimeError::ClosedAfterHandshake` instead and starts no recovery, so call
+  it again unless recovery was already running. A connection that fails without
+  a close is retried like any other failure and sends no such event.
 - Client: it keeps no subscriptions. After `RealtimeEvent::Reconnected`,
   send every subscription again.
 - Observed: rows missed while a hub was down are not replayed. Two
@@ -215,6 +224,11 @@ never as one of the others.
   `RealtimeEvent::AuthTokenRefused`; log in again and the hub reconnects
   by itself. Recovery keeps trying the refused token too, less and less
   often.
+- A hub that accepts connections and closes them straight after the
+  handshake arrives as `RealtimeEvent::ClosedAfterHandshake` (see
+  [Two hubs](#two-hubs)). The client does not know why, so it does not call
+  this a refused login. An invalid token is one known cause, so a login may
+  help.
 
 Observed (practice account, 2026-12-22), since the venue publishes none
 of these shapes:
@@ -262,9 +276,7 @@ token:
   type-7 record with no error and a normal close, all within 0.2 seconds.
 
 Unverified: whether a token that was valid and has expired gets the same
-answers. From reading the client, the User Hub's answer would show up as a
-connection and then a disconnection, repeated by recovery
-([#166](https://github.com/SharurTrading/projectx-rs/issues/166)).
+answers, and whether the User Hub closes this way for any other reason.
 
 Historical observations (recorded before the documented contract
 above; they describe those sessions, not current permission):
@@ -770,7 +782,9 @@ A short checklist from what we learned:
     trying that token slowly. The event is not repeated while the hub keeps
     refusing it, so delay a login rather than skip it, and retry one that
     fails. Do limit how often you log in: a hub that refuses the new token
-    too sends the event again.
+    too sends the event again. `RealtimeEvent::ClosedAfterHandshake` means the
+    hub cannot be used for now, and the client does not know why. Log in again
+    if the login may be stale, with the same limit, and otherwise wait.
 15. Treat `RealtimeEvent::MarketDataReplaced` as a market-stream
     ownership decision, not a logout. The market client stays down until
     you connect it again; the user hub and REST keep working regardless.

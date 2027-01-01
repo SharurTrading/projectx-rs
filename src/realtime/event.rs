@@ -123,6 +123,28 @@ pub enum RealtimeEvent {
     /// [`RealtimeError::AuthTokenRefused`](crate::RealtimeError::AuthTokenRefused)
     /// instead of emitting this event.
     AuthTokenRefused,
+    /// The hub keeps closing connections straight after the handshake, so it
+    /// cannot be used for now.
+    ///
+    /// It follows a connection that ended within two seconds of being ready
+    /// without data from the hub. From then on a connection is announced only
+    /// once it has lasted two seconds or carried data, so an unusable hub does
+    /// not send [`Self::Reconnected`] and [`Self::Disconnected`] over and over.
+    ///
+    /// The client does not know why the hub closes, so it does not report this
+    /// as a refused login. The user hub has been seen to answer a made-up token
+    /// this way, so logging in again with [`crate::Client::authenticate`] may
+    /// help, but a fault at the provider looks the same. Limit how often you log
+    /// in because of it.
+    ///
+    /// Recovery keeps trying about every five seconds, with the latest token,
+    /// and sends [`Self::Reconnected`] when a connection lasts.
+    ///
+    /// The event is not repeated until a connection lasts or the hub closes one
+    /// opened with another token. A close that `connect` has already returned
+    /// is not reported here either. The attempt's generation carries only this
+    /// event, and [`Self::Disconnected`] does not follow.
+    ClosedAfterHandshake,
     /// A provider type-1 invocation with an exact raw entity retained for typed decoding.
     Invocation(SignalRInvocation),
     /// A decoded `SignalR` JSON message.

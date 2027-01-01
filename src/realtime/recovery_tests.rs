@@ -17,7 +17,13 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream, accept_async,
+    tungstenite::{
+        Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
+};
 use tracing::{Dispatch, Event, Level, Metadata, Subscriber, span, subscriber::DefaultGuard};
 
 use super::RealtimeClient;
@@ -107,7 +113,18 @@ enum Reply {
     },
     /// Completes the handshake, then holds the socket until told to close it.
     HoldUntil(oneshot::Receiver<()>),
+    /// Completes the handshake, sends these frames and closes, as the User Hub
+    /// did for a made-up token.
+    CloseAfter(&'static [&'static str]),
+    /// Sends a close record together with the handshake response, then holds
+    /// the socket.
+    CloseInHandshake(oneshot::Receiver<()>),
+    /// Completes the handshake, then drops the connection without a close.
+    DropAfterHandshake,
 }
+
+/// The close record the User Hub sent: it gives no reason.
+const CLOSE_RECORD: &[&str] = &["{\"type\":7}\u{1e}"];
 
 /// Answers one connection per reply and counts the connections it accepts,
 /// including any that arrive after the last reply.
@@ -136,7 +153,14 @@ fn serve_hub(listener: TcpListener, replies: Vec<Reply>) -> Arc<AtomicUsize> {
                         .unwrap_or_else(|error| panic!("fixture go-ahead must arrive: {error}"));
                     answer_upgrade(stream, "401 Unauthorized").await;
                 }
-                Some(Reply::HoldUntil(end)) => hold_hub(stream, end).await,
+                Some(Reply::HoldUntil(end)) => hold_hub(stream, HANDSHAKE_RESPONSE, end).await,
+                Some(Reply::CloseInHandshake(end)) => {
+                    hold_hub(stream, "{}\u{1e}{\"type\":7}\u{1e}", end).await;
+                }
+                Some(Reply::DropAfterHandshake) => {
+                    drop(accept_hub(stream, HANDSHAKE_RESPONSE).await);
+                }
+                Some(Reply::CloseAfter(frames)) => close_hub(stream, frames).await,
                 None => {}
             }
         }
@@ -166,18 +190,41 @@ async fn answer_upgrade(mut stream: TcpStream, status: &str) {
         .unwrap_or_else(|error| panic!("fixture refusal must write: {error}"));
 }
 
-async fn hold_hub(stream: TcpStream, end: oneshot::Receiver<()>) {
+const HANDSHAKE_RESPONSE: &str = "{}\u{1e}";
+
+async fn accept_hub(stream: TcpStream, response: &'static str) -> WebSocketStream<TcpStream> {
     let mut socket = accept_async(stream)
         .await
         .unwrap_or_else(|error| panic!("fixture hub must upgrade: {error}"));
     assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
     socket
-        .send(Message::Text("{}\u{001e}".into()))
+        .send(Message::Text(response.into()))
         .await
         .unwrap_or_else(|error| panic!("fixture handshake must send: {error}"));
+    socket
+}
+
+async fn hold_hub(stream: TcpStream, response: &'static str, end: oneshot::Receiver<()>) {
+    let mut socket = accept_hub(stream, response).await;
     // A dropped sender ends the hold as well.
     let _ = end.await;
     let _ = socket.close(None).await;
+}
+
+async fn close_hub(stream: TcpStream, frames: &[&'static str]) {
+    let mut socket = accept_hub(stream, HANDSHAKE_RESPONSE).await;
+    for frame in frames {
+        socket
+            .send(Message::Text((*frame).into()))
+            .await
+            .unwrap_or_else(|error| panic!("fixture record must send: {error}"));
+    }
+    let _ = socket
+        .close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "".into(),
+        }))
+        .await;
 }
 
 /// Waits for the next event, so a missing one fails the test instead of hanging it.
@@ -539,7 +586,7 @@ async fn a_caller_can_connect_as_soon_as_it_learns_of_the_refusal() {
         .begin_connect(true)
         .unwrap_or_else(|error| panic!("recovery must claim a generation: {error}"));
     inner
-        .publish_refused_token(refused.generation)
+        .publish_failed_attempt(refused.generation, RealtimeEvent::AuthTokenRefused)
         .unwrap_or_else(|error| panic!("the refusal must be published: {error}"));
     assert_eq!(
         next_event(&mut events).await,
@@ -573,7 +620,7 @@ async fn a_refusal_is_not_reported_after_a_disconnect_has_begun() {
     let _closing = inner.begin_disconnect();
 
     assert!(matches!(
-        inner.publish_refused_token(claim.generation),
+        inner.publish_failed_attempt(claim.generation, RealtimeEvent::AuthTokenRefused),
         Err(RealtimeError::ConnectionCancelled)
     ));
     assert_eq!(events.queued_event_count(), 0);
@@ -676,4 +723,335 @@ async fn an_explicit_connect_asks_again_and_lifts_the_refusal() {
         Some(RealtimeEvent::Reconnected)
     );
     assert_eq!(requests.load(Ordering::Acquire), 5);
+}
+
+/// Connects to a hub that closes straight away, then leaves the watchdog's
+/// ticks to the test.
+async fn connect_and_be_closed(realtime: &RealtimeClient, events: &mut RealtimeEventReceiver) {
+    realtime
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("the hub accepts the connection: {error}"));
+    realtime.inner.stop_watchdog();
+    for expected in [RealtimeEvent::Connected, RealtimeEvent::Disconnected] {
+        assert_eq!(next_event(events).await, Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn a_hub_that_keeps_closing_is_reported_once_and_recovers_by_itself() {
+    let (warnings, _guards) = count_warnings();
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let (_held_tx, held_rx) = oneshot::channel();
+    let requests = serve_hub(
+        listener,
+        std::iter::repeat_with(|| Reply::CloseAfter(CLOSE_RECORD))
+            .take(13)
+            .chain([Reply::HoldUntil(held_rx)])
+            .collect(),
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+    let inner = &realtime.inner;
+    let mut awaiting_token = false;
+
+    for _ in 0..12 {
+        inner.watchdog_tick(&mut awaiting_token).await;
+    }
+    // Nobody knows why the hub closes, so recovery does not slow down.
+    assert_eq!(requests.load(Ordering::Acquire), 13);
+    assert_eq!(warnings.count(), 12);
+    // No attempt was announced as a connection, and the caller is told once.
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::ClosedAfterHandshake)
+    );
+    assert_eq!(events.queued_event_count(), 0);
+    // Nothing blames the token.
+    assert!(matches!(
+        realtime.session(),
+        Err(RealtimeError::NotConnected)
+    ));
+    assert!(inner.token.is_authenticated());
+    assert!(inner.reconnect_enabled.load(Ordering::Acquire));
+
+    // The hub works again. Nobody logs in or calls `connect`.
+    inner.watchdog_tick(&mut awaiting_token).await;
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::Reconnected)
+    );
+    assert!(realtime.is_connected());
+    assert_eq!(requests.load(Ordering::Acquire), 14);
+}
+
+#[tokio::test]
+async fn a_connection_that_lasts_ends_the_episode() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let (end_tx, end_rx) = oneshot::channel();
+    let _requests = serve_hub(
+        listener,
+        vec![
+            Reply::CloseAfter(CLOSE_RECORD),
+            Reply::CloseAfter(CLOSE_RECORD),
+            Reply::HoldUntil(end_rx),
+            Reply::CloseAfter(CLOSE_RECORD),
+            Reply::CloseAfter(CLOSE_RECORD),
+        ],
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+    let inner = &realtime.inner;
+    let mut awaiting_token = false;
+    for _ in 0..2 {
+        inner.watchdog_tick(&mut awaiting_token).await;
+    }
+    for expected in [
+        RealtimeEvent::ClosedAfterHandshake,
+        RealtimeEvent::Reconnected,
+    ] {
+        assert_eq!(next_event(&mut events).await, Some(expected));
+    }
+    end_tx
+        .send(())
+        .unwrap_or_else(|()| panic!("fixture end signal must send"));
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::Disconnected)
+    );
+
+    // That connection had lasted before it was announced, so the next one is
+    // announced at once. When it ends early, all of this starts again.
+    inner.watchdog_tick(&mut awaiting_token).await;
+    for expected in [RealtimeEvent::Reconnected, RealtimeEvent::Disconnected] {
+        assert_eq!(next_event(&mut events).await, Some(expected));
+    }
+    inner.watchdog_tick(&mut awaiting_token).await;
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::ClosedAfterHandshake)
+    );
+    assert_eq!(events.queued_event_count(), 0);
+}
+
+#[tokio::test]
+async fn one_early_close_is_retried_on_the_next_tick_and_not_reported() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let (_held_tx, held_rx) = oneshot::channel();
+    let _requests = serve_hub(
+        listener,
+        vec![Reply::CloseAfter(CLOSE_RECORD), Reply::HoldUntil(held_rx)],
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+
+    realtime.inner.watchdog_tick(&mut false).await;
+
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::Reconnected)
+    );
+}
+
+#[tokio::test]
+async fn a_hub_that_closes_for_a_new_token_as_well_is_reported_again() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let requests = serve_hub(
+        listener,
+        std::iter::repeat_with(|| Reply::CloseAfter(CLOSE_RECORD))
+            .take(5)
+            .collect(),
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "first-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+    let inner = &realtime.inner;
+    let mut awaiting_token = false;
+    for token in ["first-token", "second-token"] {
+        install_token(&realtime, token);
+        for _ in 0..2 {
+            inner.watchdog_tick(&mut awaiting_token).await;
+        }
+    }
+    assert_eq!(requests.load(Ordering::Acquire), 5);
+    // The new token did not help, so the caller is told that as well.
+    for _ in 0..2 {
+        assert_eq!(
+            next_event(&mut events).await,
+            Some(RealtimeEvent::ClosedAfterHandshake)
+        );
+    }
+    assert_eq!(events.queued_event_count(), 0);
+}
+
+#[tokio::test]
+async fn connect_returns_the_close_of_a_hub_that_just_closed() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let requests = serve_hub(
+        listener,
+        std::iter::repeat_with(|| Reply::CloseAfter(CLOSE_RECORD))
+            .take(6)
+            .collect(),
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+
+    for _ in 0..3 {
+        assert!(matches!(
+            realtime.connect().await,
+            Err(RealtimeError::ClosedAfterHandshake)
+        ));
+    }
+    // The caller knows from `connect`, so recovery does not repeat it.
+    for _ in 0..2 {
+        realtime.inner.watchdog_tick(&mut false).await;
+    }
+    assert_eq!(requests.load(Ordering::Acquire), 6);
+    assert_eq!(events.queued_event_count(), 0);
+}
+
+#[tokio::test]
+async fn a_close_record_that_came_with_the_handshake_is_recognized() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let (_held_tx, held_rx) = oneshot::channel();
+    let _requests = serve_hub(
+        listener,
+        vec![
+            Reply::CloseAfter(CLOSE_RECORD),
+            // Only the record says that this connection is over.
+            Reply::CloseInHandshake(held_rx),
+        ],
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+
+    assert!(matches!(
+        realtime.connect().await,
+        Err(RealtimeError::ClosedAfterHandshake)
+    ));
+}
+
+#[tokio::test]
+async fn a_hub_that_drops_every_connection_without_a_close_is_a_transport_failure() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let requests = serve_hub(
+        listener,
+        std::iter::repeat_with(|| Reply::DropAfterHandshake)
+            .take(5)
+            .collect(),
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+
+    for _ in 0..3 {
+        realtime.inner.watchdog_tick(&mut false).await;
+    }
+    assert!(matches!(
+        realtime.connect().await,
+        Err(RealtimeError::Transport)
+    ));
+    // `Disconnected` already said that the hub is down, and no attempt was
+    // announced as a connection.
+    assert_eq!(requests.load(Ordering::Acquire), 5);
+    assert_eq!(events.queued_event_count(), 0);
+}
+
+#[tokio::test]
+async fn a_logout_sent_before_an_early_close_is_still_delivered() {
+    const LOGOUT: &[&str] = &[
+        "{\"type\":6}\u{1e}",
+        "{\"type\":1,\"target\":\"GatewayLogout\",\"arguments\":[\"Signed out\"]}\u{1e}{\"type\":7}\u{1e}",
+    ];
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let _requests = serve_hub(
+        listener,
+        vec![Reply::CloseAfter(CLOSE_RECORD), Reply::CloseAfter(LOGOUT)],
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+
+    realtime.inner.watchdog_tick(&mut false).await;
+
+    for expected in [
+        RealtimeEvent::Reconnected,
+        RealtimeEvent::SessionRevoked {
+            reason: Some("Signed out".to_owned()),
+        },
+        RealtimeEvent::Disconnected,
+    ] {
+        assert_eq!(next_event(&mut events).await, Some(expected));
+    }
+    assert!(matches!(
+        realtime.session(),
+        Err(RealtimeError::SessionRevoked)
+    ));
+}
+
+#[tokio::test]
+async fn disconnect_does_not_wait_for_a_connection_to_prove_itself() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let (_held_tx, held_rx) = oneshot::channel();
+    let requests = serve_hub(
+        listener,
+        vec![Reply::CloseAfter(CLOSE_RECORD), Reply::HoldUntil(held_rx)],
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    install_token(&realtime, "synthetic-token");
+    connect_and_be_closed(&realtime, &mut events).await;
+
+    let (connected, disconnected) = tokio::join!(realtime.connect(), async {
+        while requests.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The connection would still need almost two seconds.
+        tokio::time::timeout(Duration::from_secs(1), realtime.disconnect()).await
+    });
+
+    assert!(matches!(connected, Err(RealtimeError::ConnectionCancelled)));
+    assert!(matches!(disconnected, Ok(Ok(()))));
+    assert_eq!(events.queued_event_count(), 0);
+}
+
+#[tokio::test]
+async fn a_disconnect_straight_after_connecting_is_not_held_against_the_hub() {
+    let (realtime, listener) = loopback_realtime(Hub::User).await;
+    let (end_tx, end_rx) = oneshot::channel::<()>();
+    let _requests = serve_hub(listener, vec![Reply::HoldUntil(end_rx)]);
+    install_token(&realtime, "synthetic-token");
+    realtime
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("the hub accepts the connection: {error}"));
+
+    // The hub closes as well, just after the caller asked to disconnect.
+    drop(end_tx);
+    let _ = realtime.disconnect().await;
+
+    assert!(!realtime.inner.early_close.lock().is_suspected());
 }

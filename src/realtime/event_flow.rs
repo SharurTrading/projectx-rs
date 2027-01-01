@@ -14,7 +14,8 @@ use super::event::RealtimeEvent;
 /// Identity of one connection attempt, scoped to its owning real-time client.
 ///
 /// Every event comes from an attempt whose socket became ready, except
-/// [`RealtimeEvent::AuthTokenRefused`], whose attempt the hub refused.
+/// [`RealtimeEvent::AuthTokenRefused`] and
+/// [`RealtimeEvent::ClosedAfterHandshake`], whose attempts the hub turned away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RealtimeGeneration(pub(super) u64);
 
