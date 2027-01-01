@@ -58,7 +58,8 @@ pub enum RealtimeError {
     /// REST client, then connect. Background recovery of an established
     /// session reports the refusal once as
     /// [`RealtimeEvent::AuthTokenRefused`](crate::RealtimeEvent::AuthTokenRefused)
-    /// and keeps trying, less and less often. An explicit `connect` that
+    /// and keeps trying, less and less often. It does not report a refusal
+    /// that `connect` has already returned. An explicit `connect` that
     /// returns this starts no recovery: unless recovery was already running,
     /// call `connect` again after authenticating. A call that needs a socket
     /// returns this while the hub is down and the refused token is still the

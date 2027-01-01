@@ -284,7 +284,7 @@ impl RealtimeInner {
         match &upgraded {
             Ok(_) => self.refused_token.lock().clear(),
             Err(RealtimeError::AuthTokenRefused) => {
-                let first = self.refused_token.lock().record(revision);
+                let first = self.refused_token.lock().record(revision, reconnecting);
                 // An explicit connect returns the refusal to its caller.
                 // Background recovery has no caller to return it to. A token
                 // that arrived during the attempt has yet to be refused.

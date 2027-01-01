@@ -49,8 +49,10 @@ they extend the earlier recordings rather than proving a complete history.
 - Client: a token a hub refuses with HTTP 401 stays in place for REST. That
   hub sends `RealtimeEvent::AuthTokenRefused` once. Log in again: recovery
   then uses the new token within about five seconds. Until there is one, it
-  tries the refused token again after 5, 10, 20 and 40 seconds, then every
-  60 seconds, in case the refusal was temporary. `connect()` asks at once.
+  tries the refused token again after about 5, 10, 20 and 40 seconds, then
+  about every 60 seconds, in case the refusal was temporary. `connect()`
+  asks at once. If `connect()` returns the refusal first, no event follows
+  for it, so log in on that error too.
 
 Client: REST logout and realtime disconnection are separate operations.
 Await each owned hub's disconnect outcome and the REST logout outcome before
@@ -129,7 +131,8 @@ rows for the accounts you subscribe.
   from elsewhere or the venue web platform is in use alongside.
 
 - Client: when a socket fails, the client reconnects about every five
-  seconds for as long as you have asked it to stay connected.
+  seconds for as long as you have asked it to stay connected. It tries a
+  token the hub refused with HTTP 401 less often (see "Login and tokens").
 - Client: it keeps no subscriptions. After `RealtimeEvent::Reconnected`,
   send every subscription again.
 - Observed: rows missed while a hub was down are not replayed. Two

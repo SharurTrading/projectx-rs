@@ -13,7 +13,8 @@ const LONGEST_WAIT_TICKS: u32 = 12;
 /// A refusal cannot be told apart from a provider fault that answers 401 for a
 /// good token, so recovery keeps presenting the token, less and less often:
 /// the wait starts at one watchdog tick and doubles to
-/// [`LONGEST_WAIT_TICKS`]. Another token is never held back by it.
+/// [`LONGEST_WAIT_TICKS`]. Another token is never held back by it, and another
+/// kind of failure is retried on the next tick as usual.
 ///
 /// This is admission state only: the HTTP session stays the sole token writer.
 #[derive(Debug, Default)]
@@ -29,19 +30,27 @@ struct Refused {
 impl TokenRefusal {
     /// Records a refusal of `revision`; answers whether it is the first since
     /// the hub last accepted a token or refused another one.
-    pub(super) fn record(&mut self, revision: TokenRevision) -> bool {
-        let previous = self
+    ///
+    /// Only a refusal that recovery met lengthens its wait. A caller who asks
+    /// again in the meantime must not delay it.
+    pub(super) fn record(&mut self, revision: TokenRevision, recovering: bool) -> bool {
+        if let Some(refused) = self
             .0
-            .as_ref()
+            .as_mut()
             .filter(|refused| refused.revision == revision)
-            .map(|refused| refused.wait);
-        let wait = previous.map_or(1, |wait| wait.saturating_mul(2).min(LONGEST_WAIT_TICKS));
+        {
+            if recovering {
+                refused.wait = refused.wait.saturating_mul(2).min(LONGEST_WAIT_TICKS);
+                refused.ticks_to_skip = refused.wait.saturating_sub(1);
+            }
+            return false;
+        }
         self.0 = Some(Refused {
             revision,
-            wait,
-            ticks_to_skip: wait.saturating_sub(1),
+            wait: 1,
+            ticks_to_skip: 0,
         });
-        previous.is_none()
+        true
     }
 
     /// Forgets the refusal, because the hub accepted a token.

@@ -386,6 +386,62 @@ async fn recovery_reconnects_by_itself_when_the_refusal_was_temporary() {
 }
 
 #[tokio::test]
+async fn a_refused_connect_does_not_lengthen_the_wait_of_recovery() {
+    let (realtime, listener) = loopback_realtime(Hub::Market).await;
+    let requests = serve_hub(
+        listener,
+        std::iter::repeat_with(|| Reply::Status("401 Unauthorized"))
+            .take(7)
+            .collect(),
+    );
+    let inner = &realtime.inner;
+    inner.reconnect_enabled.store(true, Ordering::Release);
+    install_token(&realtime, "refused-token");
+    let mut awaiting_token = false;
+
+    inner.watchdog_tick(&mut awaiting_token).await;
+    for _ in 0..4 {
+        assert!(matches!(
+            realtime.connect().await,
+            Err(RealtimeError::AuthTokenRefused)
+        ));
+    }
+    assert_eq!(requests.load(Ordering::Acquire), 5);
+    // The waits are still one tick, then two.
+    for expected in [6, 6, 7] {
+        inner.watchdog_tick(&mut awaiting_token).await;
+        assert_eq!(requests.load(Ordering::Acquire), expected);
+    }
+}
+
+#[tokio::test]
+async fn recovery_waiting_out_a_refusal_still_ends_when_nobody_receives_events() {
+    let (realtime, listener) = loopback_realtime(Hub::Market).await;
+    let requests = serve_hub(
+        listener,
+        std::iter::repeat_with(|| Reply::Status("401 Unauthorized"))
+            .take(3)
+            .collect(),
+    );
+    let events = realtime.take_event_receiver();
+    let inner = &realtime.inner;
+    inner.reconnect_enabled.store(true, Ordering::Release);
+    install_token(&realtime, "refused-token");
+    let mut awaiting_token = false;
+    for _ in 0..4 {
+        inner.watchdog_tick(&mut awaiting_token).await;
+    }
+    assert_eq!(requests.load(Ordering::Acquire), 3);
+
+    // The next three ticks would be sat out.
+    drop(events);
+    inner.watchdog_tick(&mut awaiting_token).await;
+
+    assert!(!inner.reconnect_enabled.load(Ordering::Acquire));
+    assert_eq!(requests.load(Ordering::Acquire), 3);
+}
+
+#[tokio::test]
 async fn recovery_still_retries_every_other_failure_on_each_tick() {
     let (warnings, _guards) = count_warnings();
     let (realtime, listener) = loopback_realtime(Hub::Market).await;
@@ -459,7 +515,8 @@ async fn a_token_rotated_while_its_predecessor_is_refused_is_still_tried() {
     .await
     .unwrap_or_else(|_| panic!("the refused attempt must finish"));
     assert!(!realtime.is_connected());
-    // Recovery has not stopped, so the caller is not told that it has.
+    // The refused token is no longer the current one, so there is nothing for
+    // the caller to do about it.
     assert_eq!(events.queued_event_count(), 0);
 
     inner.watchdog_tick(&mut awaiting_token).await;

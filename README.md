@@ -268,13 +268,14 @@ Do not blindly retry an uncertain mutation or infer that an uncertain subscripti
 
 SignalR control traffic remains internal. The client sends a type-6 keepalive after 15 seconds
 without an outbound frame and continues processing provider keepalives and invocation completions
-across malformed application records. A valid provider close ends the active generation;
-the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect,
+across malformed application records. A valid provider close ends the active generation; the
+caller’s Connect instruction remains active across remote closure. Only explicit Disconnect,
 dropping the owner, or a market stream another session took over cancels recovery. While the session
-has no usable token, for example after a REST call returns HTTP 401, recovery logs one warning, makes
-no attempt, and resumes after the next `authenticate()`. Recovery treats a token the hub itself
-refused with HTTP 401 in the same way. WebSocket probes run every 15 seconds; an unanswered probe for
-15 seconds ends that failed socket. Ordinary application-data silence has no deadline.
+has no usable token, for example after a REST call returns HTTP 401, recovery logs one warning,
+makes no attempt, and resumes after the next `authenticate()`. A token the hub itself refused with
+HTTP 401 is different: recovery keeps presenting it, less and less often. WebSocket probes run every
+15 seconds; an unanswered probe for 15 seconds ends that failed socket. Ordinary application-data
+silence has no deadline.
 
 ### Optional market hub
 
@@ -326,14 +327,15 @@ This client surfaces each case distinctly:
 - An HTTP 401 answer to the WebSocket upgrade returns `RealtimeError::AuthTokenRefused`. When
   background recovery gets it, that hub emits `RealtimeEvent::AuthTokenRefused` once. Log in again:
   the client does not do it for you, and recovery presents a token from `authenticate()` or a
-  validation rotation at its next five-second check. Meanwhile it presents the refused token again
-  after 5, 10, 20 and 40 seconds, then every 60 seconds, so a temporary refusal clears by itself. An
-  explicit `connect()` asks at once. While the hub is down and the refused token is still current,
-  `session()` and subscribe calls return the same error. The token is not changed, and the other hub
-  is not affected. The event is not repeated while the hub keeps refusing that token, so delay a login
-  rather than skip it, and retry one that fails. Do limit how often you log in: a hub that refuses the
-  new token too emits the event again. The User Hub answered a made-up token differently: see
-  [#166](https://github.com/SharurTrading/projectx-rs/issues/166).
+  validation rotation at its next five-second check. While the hub keeps answering 401, recovery
+  presents the refused token again after about 5, 10, 20 and 40 seconds, then about every 60
+  seconds, so a temporary refusal clears by itself. An explicit `connect()` asks at once, and a
+  refusal it has already returned is not repeated as an event. While the hub is down and the refused
+  token is still current, `session()` and subscribe calls return the same error. The token is not
+  changed, and the other hub is not affected. The event is not repeated while the hub keeps refusing
+  that token, so delay a login rather than skip it, and retry one that fails. Do limit how often you
+  log in: a hub that refuses the new token too emits the event again. The User Hub answered a
+  made-up token differently: see [#166](https://github.com/SharurTrading/projectx-rs/issues/166).
 
 One owner should authenticate again after a revocation: both hubs of the session report it. The same
 holds for a refused token, which each hub reports for itself.

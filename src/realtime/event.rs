@@ -106,15 +106,17 @@ pub enum RealtimeEvent {
     /// The client does not log in for you, never edits or clears the token
     /// because of this, and handles REST as before.
     ///
-    /// Recovery does not stop. It presents the same token again after 5, 10,
-    /// 20 and 40 seconds, then every 60 seconds, so the hub comes back by
-    /// itself if the refusal was temporary.
-    /// [`connect`](crate::RealtimeClient::connect) asks at once.
+    /// Recovery does not stop. While the hub keeps answering 401 it presents
+    /// the same token again after about 5, 10, 20 and 40 seconds, then about
+    /// every 60 seconds, so the hub comes back by itself if the refusal was
+    /// temporary. [`connect`](crate::RealtimeClient::connect) asks at once.
     ///
     /// The event is not repeated until the hub accepts a token or refuses
     /// another one, so delay a login rather than skip it, and retry one that
     /// fails. Do limit how often you log in: a hub that refuses fresh tokens
-    /// as well emits this event for each one.
+    /// as well emits this event for each one. A refusal that `connect` has
+    /// already returned is not reported here either, so log in on that error
+    /// too.
     ///
     /// The attempt opened no connection. Its generation carries only this
     /// event, and [`Self::Disconnected`] does not follow. An explicit `connect` returns

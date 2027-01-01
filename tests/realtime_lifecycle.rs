@@ -3155,8 +3155,8 @@ async fn recovery_slows_down_for_a_refused_token_and_resumes_with_a_new_login() 
     tokio::time::timeout(Duration::from_secs(5), refused_rx.recv())
         .await
         .unwrap_or_else(|_| panic!("an explicit connect must reach the hub"));
-    // Two refusals in a row, so recovery sits out the next watchdog tick and
-    // tries on the one after. It then waits longer.
+    // Recovery tries on the next watchdog tick, sits one out and tries again.
+    // It then sits out three.
     let mut attempts = 0;
     for _ in 0..4 {
         tokio::time::pause();
@@ -3169,7 +3169,7 @@ async fn recovery_slows_down_for_a_refused_token_and_resumes_with_a_new_login() 
             attempts += 1;
         }
     }
-    assert_eq!(attempts, 1, "a refused token must be presented less often");
+    assert_eq!(attempts, 2, "a refused token must be presented less often");
 
     login.delete_async().await;
     let _renewed = mock_login_and_validate(&http, RENEWED).await;
