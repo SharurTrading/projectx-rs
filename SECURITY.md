@@ -22,5 +22,5 @@ token-bearing request therefore never reaches tungstenite's request logger. Tran
 opaque. Applications must still protect proxy/server access logs and packet captures that can
 observe the documented query parameter.
 
-The ignored live probe reads credentials only from the process environment and is read-only. Run it
-deliberately; never commit its environment, terminal transcript, or captured provider responses.
+The ignored live probes read credentials only from the process environment and are read-only. Run them
+deliberately; never commit their environment, terminal transcript, or captured provider responses.

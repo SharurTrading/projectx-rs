@@ -270,7 +270,9 @@ SignalR control traffic remains internal. The client sends a type-6 keepalive af
 without an outbound frame and continues processing provider keepalives and invocation completions
 across malformed application records. A valid provider close ends the active generation;
 the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect,
-dropping the owner, or a market stream another session took over cancels recovery. WebSocket probes run every 15 seconds; an unanswered probe
+dropping the owner, or a market stream another session took over cancels recovery. While the session
+has no usable token, for example after a REST call returns HTTP 401, recovery logs one warning, makes
+no attempt, and resumes after the next `authenticate()`. WebSocket probes run every 15 seconds; an unanswered probe
 for 15 seconds ends that failed socket. Ordinary application-data silence has no deadline.
 
 ### Optional market hub
@@ -331,9 +333,9 @@ contract `2`.
 The provider does not publish these wire shapes. They were captured on a practice account on
 2026-12-22 and recorded in the [behaviour guide](docs/behaviour-guide.md), beside the documented
 contract and the older session observations it supersedes. Notices are still recognized by type-1
-invocation target alone, with any or no arguments, and no `Retry-After` value is claimed for the
-upgrade refusal, which has not been observed live
-([#156](https://github.com/SharurTrading/projectx-rs/issues/156)).
+invocation target alone, with any or no arguments. The upgrade refusal was observed on 2027-01-01: a
+sixth market connection received HTTP 429, and so did an upgrade repeated straight after it, without a
+`Retry-After`. The provider does not publish the number, so do not rely on it.
 
 ### Ordered transport gaps
 
@@ -665,6 +667,18 @@ cargo test --features live-tests --test live_read_only -- --ignored --test-threa
 This deliberately runs three serialized, read-only probes: authentication/contract discovery and
 market-hub handshake, recent MNQ history retrieval, and fresh MNQ quote plus trade/tick streaming.
 All three must pass for the live validation gate.
+
+A separate probe records how the provider refuses a Market Hub connection past its limit. It logs in
+twice, opens market hubs until one is refused, at most 32, prints the status, any `Retry-After` value
+and the header names, then closes them all. It needs the same two credentials but no
+`PROJECTX_LIVE_DATA` and no active market, and it never subscribes. It is not part of the live
+validation gate. It deliberately exceeds a limit the user's other sessions may share, so close them
+and run it well away from trading hours. It refuses to start unless
+`PROJECTX_EXCEED_CONNECTION_LIMIT` is exactly `true`:
+
+```text
+PROJECTX_EXCEED_CONNECTION_LIMIT=true cargo test --features live-tests --test live_connection_limit -- --ignored --nocapture
+```
 
 ## License
 
