@@ -49,14 +49,6 @@ async fn probe_connection_limit(
     api_key: &str,
     max_connections: usize,
 ) -> Result<Observation, String> {
-    // Log in for the raw request first, so no login happens while hubs are held.
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|error| format!("probe HTTP client failed: {error}"))?;
-    let token = raw_login(&http, &endpoints, user_name, api_key).await?;
     let credentials = Credentials::new(user_name, api_key)
         .map_err(|error| format!("credential shape is invalid: {error}"))?;
     let client = Client::builder(credentials)
@@ -67,6 +59,14 @@ async fn probe_connection_limit(
         .authenticate()
         .await
         .map_err(|error| format!("authentication failed: {error}"))?;
+    // The client exposes no token, so the raw request needs its own login.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| format!("probe HTTP client failed: {error}"))?;
+    let token = raw_login(&http, &endpoints, user_name, api_key).await?;
 
     let mut held = Vec::new();
     let refused = hold_until_refused(&client, &mut held, max_connections).await;
@@ -342,4 +342,22 @@ async fn probe_stops_at_its_cap_and_closes_every_connection() {
         .await
         .unwrap_or_else(|_| panic!("every held connection must close"))
         .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+}
+
+#[tokio::test]
+async fn probe_names_a_rejected_login_and_opens_nothing() {
+    let http = MockServer::start_async().await;
+    http.mock_async(|when, then| {
+        when.method(POST).path("/api/Auth/loginKey");
+        then.status(200)
+            .json_body(json!({"success": false, "errorCode": 3, "token": null}));
+    })
+    .await;
+    // Nothing listens on the hub address: a connection attempt would fail differently.
+    let endpoints = Endpoints::custom(&http.base_url(), "http://127.0.0.1:1")
+        .unwrap_or_else(|error| panic!("fixture endpoints must be valid: {error}"));
+
+    let outcome = probe_connection_limit(endpoints, "synthetic-user", "synthetic-key", 2).await;
+
+    assert!(matches!(outcome, Err(error) if error.contains("InvalidCredentials")));
 }
