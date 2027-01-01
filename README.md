@@ -666,6 +666,18 @@ This deliberately runs three serialized, read-only probes: authentication/contra
 market-hub handshake, recent MNQ history retrieval, and fresh MNQ quote plus trade/tick streaming.
 All three must pass for the live validation gate.
 
+A separate probe records how the provider refuses a Market Hub connection past its limit
+([#156](https://github.com/SharurTrading/projectx-rs/issues/156)). It opens market hubs until one is
+refused, at most 32, prints the status, any `Retry-After` value and the header names, then closes
+them all. It needs the same two credentials but no `PROJECTX_LIVE_DATA` and no active market, and it
+never subscribes. It is not part of the live validation gate. It deliberately exceeds a limit on the
+login, and the provider does not say how long a refusal lasts, so close that user's other sessions
+and run it well away from trading hours:
+
+```text
+cargo test --features live-tests --test live_connection_limit -- --ignored --nocapture
+```
+
 ## License
 
 Licensed under the [MIT No Attribution License (MIT-0)](LICENSE).
