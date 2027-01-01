@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Endpoints,
-    token::{TokenSession, TokenStore},
+    token::{TokenRevision, TokenSession, TokenStore},
 };
 
 use super::config::RealtimeConfig;
@@ -69,6 +69,10 @@ pub(super) struct RealtimeInner {
     // installed, keyed by that generation. A revocation notice fences
     // from this record even if teardown has already begun.
     pub(super) generation_token_session: ParkingMutex<Option<(u64, TokenSession)>>,
+    // The token this hub last refused with HTTP 401. Recovery does not
+    // present it again. This is admission state only: the HTTP session
+    // stays the sole token writer.
+    pub(super) refused_token: ParkingMutex<Option<TokenRevision>>,
     pub(super) generation: AtomicU64,
     pub(super) reconnect_enabled: AtomicBool,
     pub(super) owner_cancel: CancellationToken,
@@ -264,8 +268,8 @@ impl RealtimeInner {
             return Err(RealtimeError::SessionRevoked);
         }
         let mut claim = self.begin_connect(reconnecting)?;
-        let (url, lineage) = self.connection_url()?;
-        let mut stream = tokio::select! {
+        let (url, lineage, revision) = self.connection_url()?;
+        let upgraded = tokio::select! {
             () = claim.cancellation.cancelled() => {
                 return Err(RealtimeError::ConnectionCancelled);
             }
@@ -274,11 +278,19 @@ impl RealtimeInner {
                 upgrade_websocket(&self.http, url),
             ) => {
                 match result {
-                    Ok(result) => result?,
+                    Ok(result) => result,
                     Err(_) => return Err(RealtimeError::ConnectionTimedOut),
                 }
             }
         };
+        match &upgraded {
+            Ok(_) => *self.refused_token.lock() = None,
+            Err(RealtimeError::AuthTokenRefused) => {
+                *self.refused_token.lock() = Some(revision);
+            }
+            Err(_) => {}
+        }
+        let mut stream = upgraded?;
         let handshake_tail = tokio::select! {
             () = claim.cancellation.cancelled() => {
                 return Err(RealtimeError::ConnectionCancelled);
@@ -628,17 +640,20 @@ impl RealtimeInner {
         }
     }
 
-    async fn watchdog_tick(self: &Arc<Self>, awaiting_token: &mut bool) {
+    pub(super) async fn watchdog_tick(self: &Arc<Self>, awaiting_token: &mut bool) {
         if !self.reconnect_enabled.load(Ordering::Acquire) || self.owner_cancel.is_cancelled() {
             return;
         }
-        let disconnected = matches!(*self.lifecycle.lock(), Lifecycle::Disconnected);
-        // Without a token there is nothing to connect with. Recovery stays
-        // armed but claims no generation until the caller authenticates. It
-        // says so once per outage, because a session the periodic validator
-        // lost is otherwise reported only when its owner asks. With the event
-        // receiver gone, the attempt below ends recovery instead.
-        if disconnected && !self.token.is_authenticated() && !self.event_tx.is_closed() {
+        if !matches!(*self.lifecycle.lock(), Lifecycle::Disconnected) {
+            *awaiting_token = false;
+            return;
+        }
+        // Without a token the hub may accept there is nothing to connect with.
+        // Recovery stays armed but claims no generation until another token
+        // arrives. It says so once per outage, because a session the periodic
+        // validator lost is otherwise reported only when its owner asks. With
+        // the event receiver gone, the attempt below ends recovery instead.
+        if !self.has_token_to_present() && !self.event_tx.is_closed() {
             if !std::mem::replace(awaiting_token, true) {
                 tracing::warn!(
                     hub = ?self.hub,
@@ -647,24 +662,33 @@ impl RealtimeInner {
             }
             return;
         }
-        *awaiting_token = false;
-        if disconnected
-            && let Err(error) = self.connect_once(true).await
-            && !matches!(
-                error,
-                RealtimeError::ConnectionCancelled
-                    | RealtimeError::AlreadyConnected
-                    // Recovery stays armed but silent until the caller
-                    // reauthenticates; the SessionRevoked event already
-                    // reported the boundary once.
-                    | RealtimeError::SessionRevoked
-            )
-        {
+        let Err(error) = self.connect_once(true).await else {
+            *awaiting_token = false;
+            return;
+        };
+        // A refusal is logged below and is this outage's one warning.
+        *awaiting_token = matches!(error, RealtimeError::AuthTokenRefused);
+        if !matches!(
+            error,
+            RealtimeError::ConnectionCancelled
+                | RealtimeError::AlreadyConnected
+                // Recovery stays armed but silent until the caller
+                // reauthenticates; the SessionRevoked event already
+                // reported the boundary once.
+                | RealtimeError::SessionRevoked
+        ) {
             tracing::warn!(%error, hub = ?self.hub, "ProjectX real-time reconnect failed");
         }
     }
 
-    fn connection_url(&self) -> Result<(url::Url, TokenSession), RealtimeError> {
+    // Whether there is a usable token this hub has not refused.
+    fn has_token_to_present(&self) -> bool {
+        self.token
+            .current_revision()
+            .is_some_and(|revision| *self.refused_token.lock() != Some(revision))
+    }
+
+    fn connection_url(&self) -> Result<(url::Url, TokenSession, TokenRevision), RealtimeError> {
         let token = self
             .token
             .versioned_snapshot()
@@ -678,7 +702,7 @@ impl RealtimeInner {
             .map_err(RealtimeError::Endpoint)?;
         url.query_pairs_mut()
             .append_pair("access_token", token.expose());
-        Ok((url, token.session()))
+        Ok((url, token.session(), token.revision()))
     }
 
     pub(super) async fn send_invocation(

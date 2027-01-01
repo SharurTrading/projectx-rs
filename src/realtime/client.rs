@@ -54,6 +54,7 @@ impl RealtimeClient {
                 lifecycle: ParkingMutex::new(Lifecycle::Disconnected),
                 lifecycle_changed: Notify::new(),
                 generation_token_session: ParkingMutex::new(None),
+                refused_token: ParkingMutex::new(None),
                 generation: AtomicU64::new(0),
                 reconnect_enabled: AtomicBool::new(false),
                 owner_cancel: CancellationToken::new(),
@@ -84,6 +85,7 @@ impl RealtimeClient {
     ///
     /// Returns an error when authentication, URL construction, WebSocket
     /// upgrade, or the `SignalR` handshake fails.
+    /// [`RealtimeError::AuthTokenRefused`] means the hub refused the token.
     pub async fn connect(&self) -> Result<(), RealtimeError> {
         self.inner.connect_once(false).await
     }

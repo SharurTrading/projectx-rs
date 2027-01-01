@@ -247,6 +247,25 @@ fn websocket_upgrade_validation_rejects_untrusted_responses() {
         ),
         Err(RealtimeError::ConnectionRateLimited)
     ));
+    // So does a refused token. HTTP 403 is not one the client can name.
+    assert!(matches!(
+        validate_websocket_upgrade(
+            StatusCode::UNAUTHORIZED,
+            Version::HTTP_11,
+            &valid,
+            &expected_accept,
+        ),
+        Err(RealtimeError::AuthTokenRefused)
+    ));
+    assert!(matches!(
+        validate_websocket_upgrade(
+            StatusCode::FORBIDDEN,
+            Version::HTTP_11,
+            &valid,
+            &expected_accept,
+        ),
+        Err(RealtimeError::Transport)
+    ));
 }
 
 #[test]

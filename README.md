@@ -272,8 +272,9 @@ across malformed application records. A valid provider close ends the active gen
 the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect,
 dropping the owner, or a market stream another session took over cancels recovery. While the session
 has no usable token, for example after a REST call returns HTTP 401, recovery logs one warning, makes
-no attempt, and resumes after the next `authenticate()`. WebSocket probes run every 15 seconds; an unanswered probe
-for 15 seconds ends that failed socket. Ordinary application-data silence has no deadline.
+no attempt, and resumes after the next `authenticate()`. Recovery treats a token the hub itself
+refused with HTTP 401 in the same way. WebSocket probes run every 15 seconds; an unanswered probe for
+15 seconds ends that failed socket. Ordinary application-data silence has no deadline.
 
 ### Optional market hub
 
@@ -322,6 +323,12 @@ This client surfaces each case distinctly:
 - An HTTP 429 answer to the WebSocket upgrade returns `RealtimeError::ConnectionRateLimited`,
   distinct from a generic transport failure. Close connections that are no longer needed before
   retrying.
+- An HTTP 401 answer to the WebSocket upgrade returns `RealtimeError::AuthTokenRefused`. That hub's
+  background recovery logs it once and does not present the same token again. It resumes when
+  `authenticate()` or a validation rotation installs another token, or after an explicit `connect()`,
+  which always asks the hub, succeeds. The token itself is not changed, and the other hub is not
+  affected. The User Hub answers a bad token differently and does not reach this path: see
+  [#166](https://github.com/SharurTrading/projectx-rs/issues/166).
 
 One owner should authenticate again after a revocation: both hubs of the session report it.
 

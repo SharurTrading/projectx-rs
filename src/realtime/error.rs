@@ -53,6 +53,16 @@ pub enum RealtimeError {
     /// is carried here.
     #[error("provider refused the real-time WebSocket upgrade with HTTP 429 (connection limit)")]
     ConnectionRateLimited,
+    /// The hub refused the bearer token with HTTP 401 at the WebSocket
+    /// upgrade. Nothing was negotiated. Authenticate again through the
+    /// REST client, then connect. Background recovery makes no further
+    /// attempt with the refused token and resumes once an authentication
+    /// or a validation rotation installs another; an explicit `connect`
+    /// still asks the hub.
+    #[error(
+        "the hub refused the bearer token with HTTP 401; authenticate again before reconnecting"
+    )]
+    AuthTokenRefused,
     /// The provider revoked the session behind the current token
     /// (its `GatewayLogout` notice), so connecting with any token from
     /// that session — validation rotations included — is refused

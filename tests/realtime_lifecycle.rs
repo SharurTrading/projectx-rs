@@ -3066,6 +3066,129 @@ async fn recovery_resumes_after_a_rest_401_and_reauthentication() {
 }
 
 #[tokio::test]
+async fn recovery_stops_presenting_a_token_the_hub_refused() {
+    use tokio::io::AsyncWriteExt as _;
+
+    const REFUSED: &str = "refused-synthetic-token";
+    const RENEWED: &str = "renewed-synthetic-token";
+
+    let http = MockServer::start_async().await;
+    let (login, _validate) = mock_login_and_validate(&http, REFUSED).await;
+    let (listener, address) = bind_fixture_listener().await;
+    let (refused_tx, mut refused_rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let (mut first, _) = accept_socket(&listener).await;
+        complete_handshake(&mut first).await;
+        first
+            .close(None)
+            .await
+            .unwrap_or_else(|error| panic!("fixture socket must close: {error}"));
+        // Every upgrade that carries the refused token gets a 401.
+        loop {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .unwrap_or_else(|error| panic!("fixture hub must accept: {error}"));
+            let mut head = [0_u8; 1_024];
+            let read = stream
+                .peek(&mut head)
+                .await
+                .unwrap_or_else(|error| panic!("fixture request must read: {error}"));
+            if String::from_utf8_lossy(&head[..read]).contains(RENEWED) {
+                let mut socket = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .unwrap_or_else(|error| panic!("fixture websocket must upgrade: {error}"));
+                complete_handshake(&mut socket).await;
+                answer_invocations_until_close(&mut socket).await;
+                return;
+            }
+            refused_tx
+                .send(())
+                .unwrap_or_else(|_| panic!("fixture refusal report must send"));
+            let mut stream = stream;
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap_or_else(|error| panic!("fixture refusal must write: {error}"));
+        }
+    });
+
+    let client = fixture_client(&http, address);
+    authenticate_fixture(&client).await;
+    let realtime = client.realtime(Hub::Market);
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    realtime
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("market hub must connect: {error}"));
+    assert_eq!(events.recv().await, Some(RealtimeEvent::Connected));
+    assert_eq!(events.recv().await, Some(RealtimeEvent::Disconnected));
+
+    // The next watchdog tick presents the token once and learns it is refused.
+    tokio::time::timeout(Duration::from_secs(8), refused_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("recovery must try the token once"));
+    // An explicit connect asks the hub again and names the refusal.
+    assert!(matches!(
+        retry_while_connecting(&realtime).await,
+        Err(RealtimeError::AuthTokenRefused)
+    ));
+    tokio::time::timeout(Duration::from_secs(5), refused_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("an explicit connect must reach the hub"));
+    // Recovery makes no further attempt over several watchdog intervals.
+    for _ in 0..4 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), refused_rx.recv())
+                .await
+                .is_err(),
+            "the refused token must not be presented again"
+        );
+    }
+
+    login.delete_async().await;
+    let _renewed = mock_login_and_validate(&http, RENEWED).await;
+    authenticate_fixture(&client).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("recovery must resume after reauthentication")),
+        Some(RealtimeEvent::Reconnected)
+    );
+    realtime
+        .disconnect()
+        .await
+        .unwrap_or_else(|error| panic!("market hub must disconnect: {error}"));
+    server
+        .await
+        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+}
+
+/// Connects, waiting out a background attempt that has not finished yet.
+async fn retry_while_connecting(
+    realtime: &projectx_client::RealtimeClient,
+) -> Result<(), RealtimeError> {
+    loop {
+        match realtime.connect().await {
+            Err(RealtimeError::AlreadyConnected) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+#[tokio::test]
 async fn connection_limit_upgrade_refusal_is_typed() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

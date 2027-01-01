@@ -46,6 +46,10 @@ they extend the earlier recordings rather than proving a complete history.
   client does not log in again for you. A hub whose socket ends meanwhile
   logs one warning and makes no attempt until you log in again; then it
   reconnects by itself.
+- Client: a token a hub refuses with HTTP 401 stays in place for REST, but
+  that hub's recovery does not present it again. It logs one warning and
+  waits for another token, from a login or from background validation. If you
+  think the refusal was temporary, call `connect()`: it always asks the hub.
 
 Client: REST logout and realtime disconnection are separate operations.
 Await each owned hub's disconnect outcome and the REST logout outcome before
@@ -201,6 +205,8 @@ never as one of the others.
 - An HTTP 429 at WebSocket upgrade fails the connect with
   `RealtimeError::ConnectionRateLimited`. Close market connections
   you no longer use and connect again.
+- An HTTP 401 at WebSocket upgrade fails the connect with
+  `RealtimeError::AuthTokenRefused`. Log in again, then connect.
 
 Observed (practice account, 2026-12-22), since the venue publishes none
 of these shapes:
@@ -239,6 +245,18 @@ that user elsewhere were not ruled out. They do not show whether the venue
 counts open connections, the rate of new ones, or the address.
 
 Unverified: whether open connections carry on undisturbed after a refusal.
+
+Observed (2027-01-01, market closed), one upgrade to each hub with a made-up
+token:
+
+- The Market Hub refused the upgrade with HTTP 401.
+- The User Hub accepted the upgrade and the SignalR handshake, then sent a
+  type-7 record with no error and a normal close, all within 0.2 seconds. The
+  client sees a connection and then a disconnection, and recovery repeats that
+  ([#166](https://github.com/SharurTrading/projectx-rs/issues/166)).
+
+Unverified: whether a token that was valid and has expired gets the same
+answers.
 
 Historical observations (recorded before the documented contract
 above; they describe those sessions, not current permission):
