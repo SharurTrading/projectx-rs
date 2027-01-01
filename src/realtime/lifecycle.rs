@@ -287,6 +287,11 @@ impl RealtimeInner {
             Ok(_) => *self.refused_token.lock() = None,
             Err(RealtimeError::AuthTokenRefused) => {
                 *self.refused_token.lock() = Some(revision);
+                // An explicit connect returns the refusal to its caller.
+                // Background recovery has no caller to return it to.
+                if reconnecting {
+                    self.publish_refused_token(claim.generation)?;
+                }
             }
             Err(_) => {}
         }
@@ -389,6 +394,31 @@ impl RealtimeInner {
                 self.end_generation(generation);
                 Err(error)
             }
+        }
+    }
+
+    // No socket existed, so the generation carries this one event and no
+    // `Disconnected` follows. The lifecycle guard keeps a disconnect that has
+    // already begun from being followed by a late report.
+    fn publish_refused_token(&self, generation: u64) -> Result<(), RealtimeError> {
+        let lifecycle = self.lifecycle.lock();
+        let is_current = matches!(
+            &*lifecycle,
+            Lifecycle::Connecting {
+                generation: active,
+                cancellation,
+            } if *active == generation && !cancellation.is_cancelled()
+        );
+        if !is_current {
+            return Err(RealtimeError::ConnectionCancelled);
+        }
+        self.event_flow.start_generation(generation)?;
+        let published = self.publish(generation, RealtimeEvent::AuthTokenRefused);
+        self.event_flow.finish_generation(generation);
+        drop(lifecycle);
+        match published? {
+            PublishOutcome::Published => Ok(()),
+            PublishOutcome::StaleGeneration => Err(RealtimeError::ConnectionCancelled),
         }
     }
 
@@ -969,10 +999,18 @@ impl RealtimeInner {
             .is_some_and(|token| self.token.realtime_session_revoked(token.session()))
     }
 
+    fn current_token_refused(&self) -> bool {
+        self.token
+            .current_revision()
+            .is_some_and(|revision| *self.refused_token.lock() == Some(revision))
+    }
+
     // Why a hub without a ready socket refuses a call.
     pub(super) fn unavailable(&self) -> RealtimeError {
         if self.current_session_revoked() {
             RealtimeError::SessionRevoked
+        } else if self.current_token_refused() {
+            RealtimeError::AuthTokenRefused
         } else {
             RealtimeError::NotConnected
         }

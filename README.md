@@ -323,14 +323,18 @@ This client surfaces each case distinctly:
 - An HTTP 429 answer to the WebSocket upgrade returns `RealtimeError::ConnectionRateLimited`,
   distinct from a generic transport failure. Close connections that are no longer needed before
   retrying.
-- An HTTP 401 answer to the WebSocket upgrade returns `RealtimeError::AuthTokenRefused`. That hub's
-  background recovery logs it once and does not present the same token again. It resumes when
-  `authenticate()` or a validation rotation installs another token, or after an explicit `connect()`,
-  which always asks the hub, succeeds. The token itself is not changed, and the other hub is not
-  affected. The User Hub answers a bad token differently and does not reach this path: see
+- An HTTP 401 answer to the WebSocket upgrade returns `RealtimeError::AuthTokenRefused`. When
+  background recovery gets it, that hub emits `RealtimeEvent::AuthTokenRefused` once and does not
+  present the same token again. Recovery resumes when `authenticate()` or a validation rotation
+  installs another token. While the hub is down and the refused token is still current, `session()` and
+  subscribe calls return the same error. An explicit `connect()` still asks the hub again, and recovery
+  may use the token again once the hub accepts its upgrade. The token is not changed, and the other hub
+  is not affected. Limit how often you log in because of this event: a hub that refuses the new token
+  too emits it again. The User Hub answered a made-up token differently: see
   [#166](https://github.com/SharurTrading/projectx-rs/issues/166).
 
-One owner should authenticate again after a revocation: both hubs of the session report it.
+One owner should authenticate again after a revocation: both hubs of the session report it. The same
+holds for a refused token, which each hub reports for itself.
 
 Subscribe calls answer with a number. Zero is accepted; every other result on a typed subscribe
 target returns `RealtimeError::SubscriptionRefused` with the provider's code, because nothing was

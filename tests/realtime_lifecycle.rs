@@ -3065,10 +3065,56 @@ async fn recovery_resumes_after_a_rest_401_and_reauthentication() {
         .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
 }
 
-#[tokio::test]
-async fn recovery_stops_presenting_a_token_the_hub_refused() {
+/// Accepts one connection and ends it, then answers every upgrade with HTTP 401
+/// until one carries the `accepted` token.
+async fn serve_hub_refusing_all_but(
+    listener: TcpListener,
+    accepted: &str,
+    refused_tx: mpsc::UnboundedSender<()>,
+) {
     use tokio::io::AsyncWriteExt as _;
 
+    let (mut first, _) = accept_socket(&listener).await;
+    complete_handshake(&mut first).await;
+    first
+        .close(None)
+        .await
+        .unwrap_or_else(|error| panic!("fixture socket must close: {error}"));
+    // Every upgrade that carries the refused token gets a 401.
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .unwrap_or_else(|error| panic!("fixture hub must accept: {error}"));
+        let mut head = [0_u8; 1_024];
+        let read = stream
+            .peek(&mut head)
+            .await
+            .unwrap_or_else(|error| panic!("fixture request must read: {error}"));
+        if String::from_utf8_lossy(&head[..read]).contains(accepted) {
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .unwrap_or_else(|error| panic!("fixture websocket must upgrade: {error}"));
+            complete_handshake(&mut socket).await;
+            answer_invocations_until_close(&mut socket).await;
+            return;
+        }
+        refused_tx
+            .send(())
+            .unwrap_or_else(|_| panic!("fixture refusal report must send"));
+        // Closing with the request unread could reset the connection.
+        let (mut stream, _) = read_request_head(stream).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap_or_else(|error| panic!("fixture refusal must write: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn recovery_stops_presenting_a_token_the_hub_refused() {
     const REFUSED: &str = "refused-synthetic-token";
     const RENEWED: &str = "renewed-synthetic-token";
 
@@ -3076,44 +3122,7 @@ async fn recovery_stops_presenting_a_token_the_hub_refused() {
     let (login, _validate) = mock_login_and_validate(&http, REFUSED).await;
     let (listener, address) = bind_fixture_listener().await;
     let (refused_tx, mut refused_rx) = mpsc::unbounded_channel();
-    let server = tokio::spawn(async move {
-        let (mut first, _) = accept_socket(&listener).await;
-        complete_handshake(&mut first).await;
-        first
-            .close(None)
-            .await
-            .unwrap_or_else(|error| panic!("fixture socket must close: {error}"));
-        // Every upgrade that carries the refused token gets a 401.
-        loop {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .unwrap_or_else(|error| panic!("fixture hub must accept: {error}"));
-            let mut head = [0_u8; 1_024];
-            let read = stream
-                .peek(&mut head)
-                .await
-                .unwrap_or_else(|error| panic!("fixture request must read: {error}"));
-            if String::from_utf8_lossy(&head[..read]).contains(RENEWED) {
-                let mut socket = tokio_tungstenite::accept_async(stream)
-                    .await
-                    .unwrap_or_else(|error| panic!("fixture websocket must upgrade: {error}"));
-                complete_handshake(&mut socket).await;
-                answer_invocations_until_close(&mut socket).await;
-                return;
-            }
-            refused_tx
-                .send(())
-                .unwrap_or_else(|_| panic!("fixture refusal report must send"));
-            let mut stream = stream;
-            stream
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap_or_else(|error| panic!("fixture refusal must write: {error}"));
-        }
-    });
+    let server = tokio::spawn(serve_hub_refusing_all_but(listener, RENEWED, refused_tx));
 
     let client = fixture_client(&http, address);
     authenticate_fixture(&client).await;
@@ -3132,6 +3141,12 @@ async fn recovery_stops_presenting_a_token_the_hub_refused() {
     tokio::time::timeout(Duration::from_secs(8), refused_rx.recv())
         .await
         .unwrap_or_else(|_| panic!("recovery must try the token once"));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the caller must learn of the refusal")),
+        Some(RealtimeEvent::AuthTokenRefused)
+    );
     // An explicit connect asks the hub again and names the refusal.
     assert!(matches!(
         retry_while_connecting(&realtime).await,
@@ -3174,6 +3189,25 @@ async fn recovery_stops_presenting_a_token_the_hub_refused() {
         .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
 }
 
+/// Reads one HTTP request up to the end of its headers.
+async fn read_request_head(mut stream: tokio::net::TcpStream) -> (tokio::net::TcpStream, Vec<u8>) {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 1_024];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .unwrap_or_else(|error| panic!("fixture request must read: {error}"));
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..read]);
+    }
+    (stream, request)
+}
+
 /// Connects, waiting out a background attempt that has not finished yet.
 async fn retry_while_connecting(
     realtime: &projectx_client::RealtimeClient,
@@ -3190,7 +3224,7 @@ async fn retry_while_connecting(
 
 #[tokio::test]
 async fn connection_limit_upgrade_refusal_is_typed() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt as _;
 
     let http = MockServer::start_async().await;
     let _login = http
@@ -3211,22 +3245,11 @@ async fn connection_limit_upgrade_refusal_is_typed() {
         .local_addr()
         .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener
+        let (stream, _) = listener
             .accept()
             .await
             .unwrap_or_else(|error| panic!("fixture socket must accept: {error}"));
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 1024];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream
-                .read(&mut chunk)
-                .await
-                .unwrap_or_else(|error| panic!("fixture request must read: {error}"));
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&chunk[..read]);
-        }
+        let (mut stream, request) = read_request_head(stream).await;
         // The raw request line identifies the market hub without the
         // fixture ever retaining the token-bearing query string.
         assert!(

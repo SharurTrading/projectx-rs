@@ -73,6 +73,11 @@ fn count_warnings() -> (WarningCounter, (DefaultGuard, Dispatch)) {
 /// Builds a hub on loopback. While nothing serves the listener a connection is
 /// accepted and never answered, so an attempt ends at its connect deadline.
 async fn loopback_realtime(hub: Hub) -> (RealtimeClient, TcpListener) {
+    let (client, listener) = loopback_client().await;
+    (client.realtime(hub), listener)
+}
+
+async fn loopback_client() -> (crate::Client, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
@@ -84,18 +89,22 @@ async fn loopback_realtime(hub: Hub) -> (RealtimeClient, TcpListener) {
         .unwrap_or_else(|error| panic!("fixture credentials must be valid: {error}"));
     let endpoints = crate::Endpoints::custom(&base, &base)
         .unwrap_or_else(|error| panic!("fixture endpoints must be valid: {error}"));
-    let realtime = crate::Client::builder(credentials)
+    let client = crate::Client::builder(credentials)
         .endpoints(endpoints)
         .build()
-        .unwrap_or_else(|error| panic!("fixture client must build: {error}"))
-        .realtime(hub);
-    (realtime, listener)
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    (client, listener)
 }
 
 /// How the fixture hub answers one connection.
 enum Reply {
     /// Answers the upgrade with this status.
     Status(&'static str),
+    /// Reports the upgrade, then answers 401 once told to.
+    RefuseWhenTold {
+        arrived: oneshot::Sender<()>,
+        answer: oneshot::Receiver<()>,
+    },
     /// Completes the handshake, then holds the socket until told to close it.
     HoldUntil(oneshot::Receiver<()>),
 }
@@ -114,7 +123,19 @@ fn serve_hub(listener: TcpListener, replies: Vec<Reply>) -> Arc<AtomicUsize> {
                 .unwrap_or_else(|error| panic!("fixture hub must accept: {error}"));
             counter.fetch_add(1, Ordering::AcqRel);
             match replies.next() {
-                Some(Reply::Status(status)) => refuse_upgrade(stream, status).await,
+                Some(Reply::Status(status)) => {
+                    answer_upgrade(read_upgrade(stream).await, status).await;
+                }
+                Some(Reply::RefuseWhenTold { arrived, answer }) => {
+                    let stream = read_upgrade(stream).await;
+                    arrived
+                        .send(())
+                        .unwrap_or_else(|()| panic!("fixture arrival must send"));
+                    answer
+                        .await
+                        .unwrap_or_else(|error| panic!("fixture go-ahead must arrive: {error}"));
+                    answer_upgrade(stream, "401 Unauthorized").await;
+                }
                 Some(Reply::HoldUntil(end)) => hold_hub(stream, end).await,
                 None => {}
             }
@@ -123,7 +144,7 @@ fn serve_hub(listener: TcpListener, replies: Vec<Reply>) -> Arc<AtomicUsize> {
     requests
 }
 
-async fn refuse_upgrade(mut stream: TcpStream, status: &str) {
+async fn read_upgrade(mut stream: TcpStream) -> TcpStream {
     let mut request = Vec::new();
     let mut chunk = [0_u8; 1_024];
     while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -134,6 +155,10 @@ async fn refuse_upgrade(mut stream: TcpStream, status: &str) {
         assert_ne!(read, 0, "fixture request ended before its headers");
         request.extend_from_slice(&chunk[..read]);
     }
+    stream
+}
+
+async fn answer_upgrade(mut stream: TcpStream, status: &str) {
     let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     stream
         .write_all(answer.as_bytes())
@@ -160,6 +185,14 @@ async fn next_event(events: &mut RealtimeEventReceiver) -> Option<RealtimeEvent>
     tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap_or_else(|_| panic!("an event must arrive"))
+}
+
+fn rotate_token(realtime: &RealtimeClient, token: &str) {
+    let store = &realtime.inner.token;
+    let basis = store
+        .versioned_snapshot()
+        .unwrap_or_else(|| panic!("fixture token must exist"));
+    store.rotate_if_current(&basis, secrecy::SecretString::from(token));
 }
 
 fn install_token(realtime: &RealtimeClient, token: &str) {
@@ -238,13 +271,22 @@ async fn recovery_presents_a_refused_token_once_and_resumes_with_another() {
         vec![
             Reply::Status("401 Unauthorized"),
             Reply::Status("401 Unauthorized"),
+            Reply::Status("429 Too Many Requests"),
+            Reply::Status("429 Too Many Requests"),
             Reply::Status("503 Service Unavailable"),
             Reply::Status("503 Service Unavailable"),
         ],
     );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
     let inner = &realtime.inner;
     inner.reconnect_enabled.store(true, Ordering::Release);
     install_token(&realtime, "refused-token");
+    assert!(matches!(
+        realtime.session(),
+        Err(RealtimeError::NotConnected)
+    ));
     let mut awaiting_token = false;
 
     for _ in 0..5 {
@@ -253,31 +295,112 @@ async fn recovery_presents_a_refused_token_once_and_resumes_with_another() {
     assert_eq!(requests.load(Ordering::Acquire), 1);
     assert_eq!(inner.generation.load(Ordering::Acquire), 1);
     assert_eq!(warnings.count(), 1);
+    // The caller is told once, and every call that needs a socket says why.
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::AuthTokenRefused)
+    );
+    assert_eq!(events.queued_event_count(), 0);
+    assert!(matches!(
+        realtime.session(),
+        Err(RealtimeError::AuthTokenRefused)
+    ));
+    assert!(matches!(
+        realtime.invoke("SubscribeAccounts", &[]).await,
+        Err(RealtimeError::AuthTokenRefused)
+    ));
     // The real-time layer never writes the token, and recovery stays armed.
     assert!(inner.token.is_authenticated());
     assert!(inner.reconnect_enabled.load(Ordering::Acquire));
 
     // A validation rotation is another token, so it earns one attempt.
-    let basis = inner
-        .token
-        .versioned_snapshot()
-        .unwrap_or_else(|| panic!("fixture token must exist"));
-    inner
-        .token
-        .rotate_if_current(&basis, secrecy::SecretString::from("rotated-token"));
+    rotate_token(&realtime, "rotated-token");
     for _ in 0..5 {
         inner.watchdog_tick(&mut awaiting_token).await;
     }
     assert_eq!(requests.load(Ordering::Acquire), 2);
     assert_eq!(warnings.count(), 2);
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::AuthTokenRefused)
+    );
 
-    // Any other failure is still retried and reported on every tick.
+    // Any other failure, the connection limit included, is still retried and
+    // logged on every tick.
     install_token(&realtime, "new-login-token");
-    for _ in 0..2 {
+    for _ in 0..4 {
         inner.watchdog_tick(&mut awaiting_token).await;
     }
-    assert_eq!(requests.load(Ordering::Acquire), 4);
-    assert_eq!(warnings.count(), 4);
+    assert_eq!(requests.load(Ordering::Acquire), 6);
+    assert_eq!(warnings.count(), 6);
+    assert_eq!(events.queued_event_count(), 0);
+    assert!(matches!(
+        realtime.session(),
+        Err(RealtimeError::NotConnected)
+    ));
+}
+
+#[tokio::test]
+async fn a_token_rotated_while_its_predecessor_is_refused_is_still_tried() {
+    let (realtime, listener) = loopback_realtime(Hub::Market).await;
+    let (arrived_tx, arrived_rx) = oneshot::channel();
+    let (answer_tx, answer_rx) = oneshot::channel();
+    let (_held_tx, held_rx) = oneshot::channel();
+    let requests = serve_hub(
+        listener,
+        vec![
+            Reply::RefuseWhenTold {
+                arrived: arrived_tx,
+                answer: answer_rx,
+            },
+            Reply::HoldUntil(held_rx),
+        ],
+    );
+    let inner = &realtime.inner;
+    inner.reconnect_enabled.store(true, Ordering::Release);
+    install_token(&realtime, "expiring-token");
+    let mut awaiting_token = false;
+
+    tokio::join!(inner.watchdog_tick(&mut awaiting_token), async {
+        arrived_rx
+            .await
+            .unwrap_or_else(|error| panic!("the upgrade must arrive: {error}"));
+        rotate_token(&realtime, "rotated-token");
+        answer_tx
+            .send(())
+            .unwrap_or_else(|()| panic!("fixture go-ahead must send"));
+    });
+    assert!(!realtime.is_connected());
+
+    inner.watchdog_tick(&mut awaiting_token).await;
+    assert!(realtime.is_connected());
+    assert_eq!(requests.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn one_hub_refusing_the_token_does_not_stop_the_other() {
+    let (client, listener) = loopback_client().await;
+    let (_held_tx, held_rx) = oneshot::channel();
+    let _requests = serve_hub(
+        listener,
+        vec![Reply::Status("401 Unauthorized"), Reply::HoldUntil(held_rx)],
+    );
+    let market = client.realtime(Hub::Market);
+    let user = client.realtime(Hub::User);
+    install_token(&market, "shared-token");
+    for realtime in [&market, &user] {
+        realtime
+            .inner
+            .reconnect_enabled
+            .store(true, Ordering::Release);
+        realtime.inner.watchdog_tick(&mut false).await;
+    }
+
+    assert!(matches!(
+        market.session(),
+        Err(RealtimeError::AuthTokenRefused)
+    ));
+    assert!(user.is_connected());
 }
 
 #[tokio::test]
@@ -289,6 +412,7 @@ async fn an_explicit_connect_asks_again_and_lifts_the_refusal() {
         listener,
         vec![
             Reply::Status("401 Unauthorized"),
+            Reply::Status("503 Service Unavailable"),
             Reply::HoldUntil(end_rx),
             Reply::HoldUntil(held_rx),
         ],
@@ -297,23 +421,35 @@ async fn an_explicit_connect_asks_again_and_lifts_the_refusal() {
         .take_event_receiver()
         .unwrap_or_else(|| panic!("event receiver must be available once"));
     install_token(&realtime, "briefly-refused-token");
+    let mut awaiting_token = false;
 
     assert!(matches!(
         realtime.connect().await,
         Err(RealtimeError::AuthTokenRefused)
     ));
-    let mut awaiting_token = false;
     realtime.inner.watchdog_tick(&mut awaiting_token).await;
     assert_eq!(requests.load(Ordering::Acquire), 1);
+
+    // An answer that says nothing about the token leaves the refusal standing.
+    assert!(matches!(
+        realtime.connect().await,
+        Err(RealtimeError::Transport)
+    ));
+    realtime.inner.watchdog_tick(&mut awaiting_token).await;
+    assert_eq!(requests.load(Ordering::Acquire), 2);
 
     realtime
         .connect()
         .await
         .unwrap_or_else(|error| panic!("the hub accepts the token now: {error}"));
+    // The caller had each error itself, so `Connected` is the first event.
     assert_eq!(
         next_event(&mut events).await,
         Some(RealtimeEvent::Connected)
     );
+    // A healthy connection ends the outage, so the next one is logged again.
+    realtime.inner.watchdog_tick(&mut awaiting_token).await;
+    assert!(!awaiting_token);
     end_tx
         .send(())
         .unwrap_or_else(|()| panic!("fixture end signal must send"));
@@ -328,5 +464,5 @@ async fn an_explicit_connect_asks_again_and_lifts_the_refusal() {
         next_event(&mut events).await,
         Some(RealtimeEvent::Reconnected)
     );
-    assert_eq!(requests.load(Ordering::Acquire), 3);
+    assert_eq!(requests.load(Ordering::Acquire), 4);
 }

@@ -97,6 +97,24 @@ pub enum RealtimeEvent {
         /// text; `None` for a notice with no arguments or another shape.
         reason: Option<String>,
     },
+    /// Background recovery stopped because the hub refused the bearer token
+    /// with HTTP 401.
+    ///
+    /// Recovery does not present that token to this hub again. It stays
+    /// requested, and resumes when [`crate::Client::authenticate`] or a
+    /// validation rotation installs another token. If the refusal may have
+    /// been temporary, [`connect`](crate::RealtimeClient::connect) asks the
+    /// hub again with the same token. The client never edits or clears the
+    /// token because of this, and REST handling is unchanged.
+    ///
+    /// Limit how often you authenticate in response. A hub that refuses
+    /// fresh tokens as well emits this event again for each one.
+    ///
+    /// The attempt opened no connection, so [`Self::Disconnected`] does not
+    /// follow. An explicit `connect` returns
+    /// [`RealtimeError::AuthTokenRefused`](crate::RealtimeError::AuthTokenRefused)
+    /// instead of emitting this event.
+    AuthTokenRefused,
     /// A provider type-1 invocation with an exact raw entity retained for typed decoding.
     Invocation(SignalRInvocation),
     /// A decoded `SignalR` JSON message.

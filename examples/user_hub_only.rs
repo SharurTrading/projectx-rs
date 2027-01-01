@@ -58,6 +58,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::warn!(?reason, "the provider revoked this session");
                 client.authenticate().await?;
             }
+            RealtimeEvent::AuthTokenRefused => {
+                // Recovery waits for another token, then reconnects by itself.
+                // A real application limits how often it logs in here: a hub
+                // that also refuses the new token sends this event again.
+                tracing::warn!("the hub refused the login");
+                client.authenticate().await?;
+            }
             RealtimeEvent::TransportGap => {
                 // Mark downstream state stale and start reconciliation.
                 tracing::warn!("real-time continuity lost; application recovery required");
