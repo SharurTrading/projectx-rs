@@ -222,8 +222,23 @@ of these shapes:
   unknown contract or an account of another login, and `2` for an
   expired contract. An unsubscribe completes with `"result":null`.
 
-Unverified: any `Retry-After` on the connection-limit 429, tracked in
-[#156](https://github.com/SharurTrading/projectx-rs/issues/156).
+Observed (one TopstepX user, 2027-01-01, market closed), for the connection
+limit:
+
+- Five market connections opened, and all five were still connected when the
+  sixth upgrade was refused with HTTP 429. Two runs gave the same count.
+- In the second run, an upgrade straight after that refusal, with a second
+  login of the same user, received a 429 as well. Its headers were `date`,
+  `content-length`, `connection` and `server`, so there was no `Retry-After`.
+- About 90 seconds after the connections were closed, five could be opened
+  again.
+
+The venue does not publish the number, so do not build on five. The runs
+opened a connection every 250 milliseconds from one address, and sessions of
+that user elsewhere were not ruled out. They do not show whether the venue
+counts open connections, the rate of new ones, or the address.
+
+Unverified: whether open connections carry on undisturbed after a refusal.
 
 Historical observations (recorded before the documented contract
 above; they describe those sessions, not current permission):
@@ -748,6 +763,6 @@ These are limits of the venue or of our evidence, not promises.
 | Bracket legs after another way of going flat | Not seen |
 | Service after `GatewayLogout` | Revocation documented 2026-12-21; continued service not stated |
 | Notice payloads and subscribe result codes | Not published; observed 2026-12-22 (see [When the venue ends your session](#when-the-venue-ends-your-session)) |
-| Connection-limit 429 response | Documented, not observed; [#156](https://github.com/SharurTrading/projectx-rs/issues/156) |
+| Market connection limit per user | Number not published; a sixth connection was refused 2027-01-01, without a `Retry-After` (see [When the venue ends your session](#when-the-venue-ends-your-session)) |
 | Copier follower rejection | Reported, not observed |
 | History with `BarUnit::Tick` | Not tested |

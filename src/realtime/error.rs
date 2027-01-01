@@ -49,7 +49,8 @@ pub enum RealtimeError {
     /// longer needed before connecting again. Background recovery of an
     /// established session keeps retrying past it; an explicit `connect`
     /// that returns it is not retried. The provider publishes no `Retry-After`
-    /// contract for this response, so none is carried here.
+    /// contract for this response and sent none when it was observed, so none
+    /// is carried here.
     #[error("provider refused the real-time WebSocket upgrade with HTTP 429 (connection limit)")]
     ConnectionRateLimited,
     /// The provider revoked the session behind the current token

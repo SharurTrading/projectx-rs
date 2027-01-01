@@ -45,7 +45,7 @@ The minimum supported Rust version is the `rust-version` in `Cargo.toml`,
 stated in `README.md` and in this guide (currently 1.95.0). Raising it is at
 least a minor release and must be recorded in the changelog; every statement
 of it moves together, including the hand check in step 6. `rust-toolchain.toml`
-is the build toolchain for CI and development (currently 1.100.1); it may lead
+is the build toolchain for CI and development (currently 1.101.0); it may lead
 the minimum supported version without raising it. No CI job builds with the
 minimum supported version, so release preparation checks it by hand.
 
@@ -118,10 +118,10 @@ Before the release PR, confirm the pre-merge items from `AGENTS.md`:
    ```
 
    Release validation stays deterministic and credential-free
-   (`PX-VALIDATE-01`). The ignored, read-only live probe in
-   `tests/live_read_only.rs` is deliberately invoked by operators and is
-   never a release gate; do not run it with real credentials to "check"
-   a release.
+   (`PX-VALIDATE-01`). The ignored, read-only live probes in
+   `tests/live_read_only.rs` and `tests/live_connection_limit.rs` are
+   deliberately invoked by operators and are never a release gate; do not
+   run them with real credentials to "check" a release.
 7. Inspect `cargo package --list --locked`. The archive is limited by the
    `include` list in `Cargo.toml` (`src/`, `tests/`, `examples/`,
    `CHANGELOG.md`, `Cargo.lock`, `Cargo.toml`, `LICENSE`, `README.md`,
