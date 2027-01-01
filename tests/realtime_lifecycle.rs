@@ -2982,6 +2982,90 @@ async fn revocation_fences_the_session_until_reauthentication() {
 }
 
 #[tokio::test]
+async fn recovery_resumes_after_a_rest_401_and_reauthentication() {
+    let http = MockServer::start_async().await;
+    let (_login, _validate) = mock_login_and_validate(&http, "unauthorized-synthetic-token").await;
+    let _accounts = http
+        .mock_async(|when, then| {
+            when.method(POST).path("/api/Account/search");
+            then.status(401).json_body(json!({"success": false}));
+        })
+        .await;
+    let (listener, address) = bind_fixture_listener().await;
+    let (end_tx, end_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut first, _) = accept_socket(&listener).await;
+        complete_handshake(&mut first).await;
+        end_rx
+            .await
+            .unwrap_or_else(|error| panic!("end signal must arrive: {error}"));
+        first
+            .close(None)
+            .await
+            .unwrap_or_else(|error| panic!("fixture socket must close: {error}"));
+        let (mut second, _) = accept_socket(&listener).await;
+        complete_handshake(&mut second).await;
+        answer_invocations_until_close(&mut second).await;
+    });
+
+    let client = fixture_client(&http, address);
+    authenticate_fixture(&client).await;
+    let realtime = client.realtime(Hub::User);
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    realtime
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must connect: {error}"));
+    assert_eq!(events.recv().await, Some(RealtimeEvent::Connected));
+
+    // The 401 ends the REST session, then the venue ends the socket.
+    assert!(matches!(
+        client.search_active_accounts().await,
+        Err(projectx_client::Error::UnexpectedStatus { status: 401 })
+    ));
+    end_tx
+        .send(())
+        .unwrap_or_else(|()| panic!("fixture end signal must send"));
+    assert_eq!(events.recv().await, Some(RealtimeEvent::Disconnected));
+
+    // Recovery waits out several watchdog intervals without a token.
+    tokio::time::pause();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(21), events.recv())
+            .await
+            .is_err(),
+        "nothing may be reported while there is no token"
+    );
+    tokio::time::resume();
+    // An explicit connect still says why it cannot proceed.
+    assert!(matches!(
+        realtime.connect().await,
+        Err(RealtimeError::MissingAuthToken)
+    ));
+
+    authenticate_fixture(&client).await;
+    // Reach the next watchdog tick, then let the real socket connect.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("recovery must resume after reauthentication")),
+        Some(RealtimeEvent::Reconnected)
+    );
+    realtime
+        .disconnect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must disconnect: {error}"));
+    server
+        .await
+        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+}
+
+#[tokio::test]
 async fn connection_limit_upgrade_refusal_is_typed() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

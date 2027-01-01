@@ -257,8 +257,9 @@ impl RealtimeInner {
     ) -> Result<(), RealtimeError> {
         // Refuse a fenced session before claiming a generation, so
         // background recovery makes no attempt — and burns no
-        // generation — with a token the provider has revoked. Absence
-        // of a token keeps its existing MissingAuthToken path below.
+        // generation — with a token the provider has revoked. An explicit
+        // connect without a token keeps its MissingAuthToken path below;
+        // the watchdog checks for one before it calls this.
         if self.current_session_revoked() {
             return Err(RealtimeError::SessionRevoked);
         }
@@ -628,6 +629,12 @@ impl RealtimeInner {
 
     async fn watchdog_tick(self: &Arc<Self>) {
         if !self.reconnect_enabled.load(Ordering::Acquire) || self.owner_cancel.is_cancelled() {
+            return;
+        }
+        // Without a token there is nothing to connect with. Recovery stays
+        // armed but claims no generation until the caller authenticates; the
+        // REST call that ended the session already reported why.
+        if !self.token.is_authenticated() {
             return;
         }
         let disconnected = matches!(*self.lifecycle.lock(), Lifecycle::Disconnected);
