@@ -3036,7 +3036,7 @@ async fn recovery_resumes_after_a_rest_401_and_reauthentication() {
         tokio::time::timeout(Duration::from_secs(21), events.recv())
             .await
             .is_err(),
-        "nothing may be reported while there is no token"
+        "no connection event may arrive while there is no token"
     );
     tokio::time::resume();
     // An explicit connect still says why it cannot proceed.

@@ -606,6 +606,7 @@ impl RealtimeInner {
         *watchdog = Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(WATCHDOG_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut awaiting_token = false;
             loop {
                 tokio::select! {
                     biased;
@@ -614,7 +615,7 @@ impl RealtimeInner {
                         let Some(inner) = weak.upgrade() else {
                             break;
                         };
-                        inner.watchdog_tick().await;
+                        inner.watchdog_tick(&mut awaiting_token).await;
                     }
                 }
             }
@@ -627,17 +628,26 @@ impl RealtimeInner {
         }
     }
 
-    async fn watchdog_tick(self: &Arc<Self>) {
+    async fn watchdog_tick(self: &Arc<Self>, awaiting_token: &mut bool) {
         if !self.reconnect_enabled.load(Ordering::Acquire) || self.owner_cancel.is_cancelled() {
             return;
         }
+        let disconnected = matches!(*self.lifecycle.lock(), Lifecycle::Disconnected);
         // Without a token there is nothing to connect with. Recovery stays
-        // armed but claims no generation until the caller authenticates; the
-        // REST call that ended the session already reported why.
-        if !self.token.is_authenticated() {
+        // armed but claims no generation until the caller authenticates. It
+        // says so once per outage, because a session the periodic validator
+        // lost is otherwise reported only when its owner asks. With the event
+        // receiver gone, the attempt below ends recovery instead.
+        if disconnected && !self.token.is_authenticated() && !self.event_tx.is_closed() {
+            if !std::mem::replace(awaiting_token, true) {
+                tracing::warn!(
+                    hub = ?self.hub,
+                    "ProjectX real-time reconnect is waiting for authentication"
+                );
+            }
             return;
         }
-        let disconnected = matches!(*self.lifecycle.lock(), Lifecycle::Disconnected);
+        *awaiting_token = false;
         if disconnected
             && let Err(error) = self.connect_once(true).await
             && !matches!(

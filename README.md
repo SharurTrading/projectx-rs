@@ -271,8 +271,8 @@ without an outbound frame and continues processing provider keepalives and invoc
 across malformed application records. A valid provider close ends the active generation;
 the caller’s Connect instruction remains active across remote closure. Only explicit Disconnect,
 dropping the owner, or a market stream another session took over cancels recovery. While the session
-has no usable token, for example after an HTTP 401, recovery waits without attempts or log warnings
-and resumes after the next `authenticate()`. WebSocket probes run every 15 seconds; an unanswered probe
+has no usable token, for example after a REST call returns HTTP 401, recovery logs one warning, makes
+no attempt, and resumes after the next `authenticate()`. WebSocket probes run every 15 seconds; an unanswered probe
 for 15 seconds ends that failed socket. Ordinary application-data silence has no deadline.
 
 ### Optional market hub
