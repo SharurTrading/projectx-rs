@@ -24,6 +24,7 @@ use super::event::Hub;
 use super::event_flow::{EventFlow, RealtimeEventReceiver, RealtimeGeneration};
 use super::lifecycle::{Lifecycle, RealtimeInner};
 use super::session_handle::RealtimeSession;
+use super::token_refusal::TokenRefusal;
 
 /// `SignalR`-over-WebSocket client for one `ProjectX` hub.
 ///
@@ -54,7 +55,7 @@ impl RealtimeClient {
                 lifecycle: ParkingMutex::new(Lifecycle::Disconnected),
                 lifecycle_changed: Notify::new(),
                 generation_token_session: ParkingMutex::new(None),
-                refused_token: ParkingMutex::new(None),
+                refused_token: ParkingMutex::new(TokenRefusal::default()),
                 generation: AtomicU64::new(0),
                 reconnect_enabled: AtomicBool::new(false),
                 owner_cancel: CancellationToken::new(),

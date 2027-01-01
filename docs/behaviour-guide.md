@@ -46,12 +46,11 @@ they extend the earlier recordings rather than proving a complete history.
   client does not log in again for you. A hub whose socket ends meanwhile
   logs one warning and makes no attempt until you log in again; then it
   reconnects by itself.
-- Client: a token a hub refuses with HTTP 401 stays in place for REST, but
-  that hub's recovery does not present it again. It sends
-  `RealtimeEvent::AuthTokenRefused` once and waits for another token, from a
-  login or from a background validation that returns one. If you think the
-  refusal was temporary, call `connect()`: it asks the hub again with the
-  same token.
+- Client: a token a hub refuses with HTTP 401 stays in place for REST. That
+  hub sends `RealtimeEvent::AuthTokenRefused` once. Log in again: recovery
+  then uses the new token within about five seconds. Until there is one, it
+  tries the refused token again after 5, 10, 20 and 40 seconds, then every
+  60 seconds, in case the refusal was temporary. `connect()` asks at once.
 
 Client: REST logout and realtime disconnection are separate operations.
 Await each owned hub's disconnect outcome and the REST logout outcome before
@@ -211,7 +210,8 @@ never as one of the others.
   `RealtimeError::AuthTokenRefused`. Log in again, then connect. When
   background recovery gets the 401, it arrives as
   `RealtimeEvent::AuthTokenRefused`; log in again and the hub reconnects
-  by itself.
+  by itself. Recovery keeps trying the refused token too, less and less
+  often.
 
 Observed (practice account, 2026-12-22), since the venue publishes none
 of these shapes:
@@ -762,11 +762,12 @@ A short checklist from what we learned:
     snapshot.
 14. Treat `RealtimeEvent::SessionRevoked` (the venue's `GatewayLogout`)
     as the end of the session: log in again before reconnecting, and do
-    not expect the client to retry with the revoked token. Do the same on
-    `RealtimeEvent::AuthTokenRefused`. It is not repeated for the same
-    token, so delay a login rather than skip it, and retry one that fails.
-    Do limit how often you log in: a hub that refuses the new token too
-    sends the event again.
+    not expect the client to retry with the revoked token. Log in again on
+    `RealtimeEvent::AuthTokenRefused` too, although the client does keep
+    trying that token slowly. The event is not repeated while the hub keeps
+    refusing it, so delay a login rather than skip it, and retry one that
+    fails. Do limit how often you log in: a hub that refuses the new token
+    too sends the event again.
 15. Treat `RealtimeEvent::MarketDataReplaced` as a market-stream
     ownership decision, not a logout. The market client stays down until
     you connect it again; the user hub and REST keep working regardless.

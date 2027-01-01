@@ -41,6 +41,7 @@ use super::invocation::{
 use super::socket::{
     join_socket_tasks, negotiate_handshake, run_reader, run_writer, send_queued, upgrade_websocket,
 };
+use super::token_refusal::TokenRefusal;
 
 const COALESCED_RECORD_QUANTUM: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,10 +70,7 @@ pub(super) struct RealtimeInner {
     // installed, keyed by that generation. A revocation notice fences
     // from this record even if teardown has already begun.
     pub(super) generation_token_session: ParkingMutex<Option<(u64, TokenSession)>>,
-    // The token this hub last refused with HTTP 401. Recovery does not
-    // present it again. This is admission state only: the HTTP session
-    // stays the sole token writer.
-    pub(super) refused_token: ParkingMutex<Option<TokenRevision>>,
+    pub(super) refused_token: ParkingMutex<TokenRefusal>,
     pub(super) generation: AtomicU64,
     pub(super) reconnect_enabled: AtomicBool,
     pub(super) owner_cancel: CancellationToken,
@@ -284,13 +282,17 @@ impl RealtimeInner {
             }
         };
         match &upgraded {
-            Ok(_) => *self.refused_token.lock() = None,
+            Ok(_) => self.refused_token.lock().clear(),
             Err(RealtimeError::AuthTokenRefused) => {
-                *self.refused_token.lock() = Some(revision);
+                let first = self.refused_token.lock().record(revision);
                 // An explicit connect returns the refusal to its caller.
-                // Background recovery has no caller to return it to. It has
-                // not stopped if another token arrived during the attempt.
-                if reconnecting && !self.has_token_to_present() {
+                // Background recovery has no caller to return it to. A token
+                // that arrived during the attempt has yet to be refused.
+                let superseded = self
+                    .token
+                    .current_revision()
+                    .is_some_and(|current| current != revision);
+                if reconnecting && first && !superseded {
                     self.publish_refused_token(claim.generation)?;
                 }
             }
@@ -682,26 +684,30 @@ impl RealtimeInner {
             *awaiting_token = false;
             return;
         }
-        // Without a token the hub may accept there is nothing to connect with.
-        // Recovery stays armed but claims no generation until another token
-        // arrives. It says so once per outage, because a session the periodic
-        // validator lost is otherwise reported only when its owner asks. With
-        // the event receiver gone, the attempt below ends recovery instead.
-        if !self.has_token_to_present() && !self.event_tx.is_closed() {
-            if !std::mem::replace(awaiting_token, true) {
-                tracing::warn!(
-                    hub = ?self.hub,
-                    "ProjectX real-time reconnect is waiting for authentication"
-                );
+        // With the event receiver gone, the attempt below ends recovery, so
+        // neither wait applies.
+        if !self.event_tx.is_closed() {
+            // Without a token there is nothing to connect with. Recovery stays
+            // armed but claims no generation until one arrives. It says so
+            // once per outage, because a session the periodic validator lost
+            // is otherwise reported only when its owner asks.
+            let Some(revision) = self.token.current_revision() else {
+                if !std::mem::replace(awaiting_token, true) {
+                    tracing::warn!(
+                        hub = ?self.hub,
+                        "ProjectX real-time reconnect is waiting for authentication"
+                    );
+                }
+                return;
+            };
+            *awaiting_token = false;
+            if self.refused_token.lock().skips_tick(revision) {
+                return;
             }
-            return;
         }
         let Err(error) = self.connect_once(true).await else {
-            *awaiting_token = false;
             return;
         };
-        // A refusal is logged below and is this outage's one warning.
-        *awaiting_token = matches!(error, RealtimeError::AuthTokenRefused);
         if !matches!(
             error,
             RealtimeError::ConnectionCancelled
@@ -713,13 +719,6 @@ impl RealtimeInner {
         ) {
             tracing::warn!(%error, hub = ?self.hub, "ProjectX real-time reconnect failed");
         }
-    }
-
-    // Whether there is a usable token this hub has not refused.
-    fn has_token_to_present(&self) -> bool {
-        self.token
-            .current_revision()
-            .is_some_and(|revision| *self.refused_token.lock() != Some(revision))
     }
 
     fn connection_url(&self) -> Result<(url::Url, TokenSession, TokenRevision), RealtimeError> {
@@ -1006,7 +1005,7 @@ impl RealtimeInner {
     fn current_token_refused(&self) -> bool {
         self.token
             .current_revision()
-            .is_some_and(|revision| *self.refused_token.lock() == Some(revision))
+            .is_some_and(|revision| self.refused_token.lock().covers(revision))
     }
 
     // Why a hub without a ready socket refuses a call.

@@ -34,11 +34,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The next event retains its place after this loss notification.
                 tracing::warn!("real-time continuity lost; application recovery required");
             }
-            RealtimeEvent::MarketDataReplaced
-            | RealtimeEvent::SessionRevoked { .. }
-            | RealtimeEvent::AuthTokenRefused => {
-                // None of these reconnects by itself: another session holds
-                // the stream, or the login has ended or was refused.
+            RealtimeEvent::AuthTokenRefused => {
+                // The login may no longer be valid. A real application logs in
+                // again here, and limits how often. Recovery meanwhile keeps
+                // trying the same token, in case the refusal was temporary.
+                tracing::warn!("the hub refused the login");
+            }
+            RealtimeEvent::MarketDataReplaced | RealtimeEvent::SessionRevoked { .. } => {
+                // Neither reconnects by itself: another session holds the
+                // stream, or the provider ended the login.
                 break;
             }
             _ => {}

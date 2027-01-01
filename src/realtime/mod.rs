@@ -12,6 +12,7 @@ mod invocation;
 mod lifecycle;
 mod session_handle;
 mod socket;
+mod token_refusal;
 
 #[cfg(test)]
 mod admission_tests;

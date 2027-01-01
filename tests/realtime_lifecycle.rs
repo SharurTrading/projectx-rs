@@ -3114,7 +3114,7 @@ async fn serve_hub_refusing_all_but(
 }
 
 #[tokio::test]
-async fn recovery_stops_presenting_a_token_the_hub_refused() {
+async fn recovery_slows_down_for_a_refused_token_and_resumes_with_a_new_login() {
     const REFUSED: &str = "refused-synthetic-token";
     const RENEWED: &str = "renewed-synthetic-token";
 
@@ -3137,10 +3137,10 @@ async fn recovery_stops_presenting_a_token_the_hub_refused() {
     assert_eq!(events.recv().await, Some(RealtimeEvent::Connected));
     assert_eq!(events.recv().await, Some(RealtimeEvent::Disconnected));
 
-    // The next watchdog tick presents the token once and learns it is refused.
+    // The next watchdog tick presents the token and learns it is refused.
     tokio::time::timeout(Duration::from_secs(8), refused_rx.recv())
         .await
-        .unwrap_or_else(|_| panic!("recovery must try the token once"));
+        .unwrap_or_else(|_| panic!("recovery must try the token"));
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
@@ -3155,18 +3155,21 @@ async fn recovery_stops_presenting_a_token_the_hub_refused() {
     tokio::time::timeout(Duration::from_secs(5), refused_rx.recv())
         .await
         .unwrap_or_else(|_| panic!("an explicit connect must reach the hub"));
-    // Recovery makes no further attempt over several watchdog intervals.
+    // Two refusals in a row, so recovery sits out the next watchdog tick and
+    // tries on the one after. It then waits longer.
+    let mut attempts = 0;
     for _ in 0..4 {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(5)).await;
         tokio::time::resume();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), refused_rx.recv())
-                .await
-                .is_err(),
-            "the refused token must not be presented again"
-        );
+        if tokio::time::timeout(Duration::from_millis(100), refused_rx.recv())
+            .await
+            .is_ok()
+        {
+            attempts += 1;
+        }
     }
+    assert_eq!(attempts, 1, "a refused token must be presented less often");
 
     login.delete_async().await;
     let _renewed = mock_login_and_validate(&http, RENEWED).await;

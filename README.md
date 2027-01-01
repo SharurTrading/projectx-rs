@@ -324,14 +324,15 @@ This client surfaces each case distinctly:
   distinct from a generic transport failure. Close connections that are no longer needed before
   retrying.
 - An HTTP 401 answer to the WebSocket upgrade returns `RealtimeError::AuthTokenRefused`. When
-  background recovery gets it, that hub emits `RealtimeEvent::AuthTokenRefused` once and does not
-  present the same token again. Recovery resumes when `authenticate()` or a validation rotation
-  installs another token. While the hub is down and the refused token is still current, `session()` and
-  subscribe calls return the same error. An explicit `connect()` still asks the hub again, and recovery
-  may use the token again once the hub accepts its upgrade. The token is not changed, and the other hub
-  is not affected. The event is not repeated for the same token, so delay a login rather than skip it,
-  and retry one that fails. Do limit how often you log in: a hub that refuses the new token too emits
-  the event again. The User Hub answered a made-up token differently: see
+  background recovery gets it, that hub emits `RealtimeEvent::AuthTokenRefused` once. Log in again:
+  the client does not do it for you, and recovery presents a token from `authenticate()` or a
+  validation rotation at its next five-second check. Meanwhile it presents the refused token again
+  after 5, 10, 20 and 40 seconds, then every 60 seconds, so a temporary refusal clears by itself. An
+  explicit `connect()` asks at once. While the hub is down and the refused token is still current,
+  `session()` and subscribe calls return the same error. The token is not changed, and the other hub
+  is not affected. The event is not repeated while the hub keeps refusing that token, so delay a login
+  rather than skip it, and retry one that fails. Do limit how often you log in: a hub that refuses the
+  new token too emits the event again. The User Hub answered a made-up token differently: see
   [#166](https://github.com/SharurTrading/projectx-rs/issues/166).
 
 One owner should authenticate again after a revocation: both hubs of the session report it. The same

@@ -97,20 +97,24 @@ pub enum RealtimeEvent {
         /// text; `None` for a notice with no arguments or another shape.
         reason: Option<String>,
     },
-    /// Background recovery stopped because the hub refused the bearer token
-    /// with HTTP 401.
+    /// The hub refused the bearer token with HTTP 401 during background
+    /// recovery.
     ///
-    /// Recovery stays requested, and resumes when
-    /// [`crate::Client::authenticate`] or a validation rotation installs
-    /// another token. If the refusal may have been temporary,
-    /// [`connect`](crate::RealtimeClient::connect) asks the hub again with
-    /// the same token, and recovery may use that token again once the hub
-    /// accepts it. The client never edits or clears the token because of
-    /// this, and REST handling is unchanged.
+    /// The usual cause is a token that is no longer valid, so log in again
+    /// with [`crate::Client::authenticate`]. Recovery presents another token,
+    /// from a login or a validation rotation, at its next five-second check.
+    /// The client does not log in for you, never edits or clears the token
+    /// because of this, and handles REST as before.
     ///
-    /// The event is not repeated for the same token, so delay a login rather
-    /// than skip it, and retry one that fails. Do limit how often you log in:
-    /// a hub that refuses fresh tokens as well emits this event for each one.
+    /// Recovery does not stop. It presents the same token again after 5, 10,
+    /// 20 and 40 seconds, then every 60 seconds, so the hub comes back by
+    /// itself if the refusal was temporary.
+    /// [`connect`](crate::RealtimeClient::connect) asks at once.
+    ///
+    /// The event is not repeated until the hub accepts a token or refuses
+    /// another one, so delay a login rather than skip it, and retry one that
+    /// fails. Do limit how often you log in: a hub that refuses fresh tokens
+    /// as well emits this event for each one.
     ///
     /// The attempt opened no connection. Its generation carries only this
     /// event, and [`Self::Disconnected`] does not follow. An explicit `connect` returns

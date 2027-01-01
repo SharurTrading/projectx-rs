@@ -59,11 +59,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 client.authenticate().await?;
             }
             RealtimeEvent::AuthTokenRefused => {
-                // Recovery waits for another token, then reconnects by itself.
+                // Recovery reconnects by itself with the new token.
                 // A real application limits how often it logs in here, because
                 // a hub that also refuses the new token sends this again. It
                 // delays a login rather than skip it: the event is not
-                // repeated for the same token.
+                // repeated while the hub keeps refusing the same token.
                 tracing::warn!("the hub refused the login");
                 client.authenticate().await?;
             }

@@ -263,19 +263,14 @@ async fn recovery_without_a_token_still_ends_when_nobody_receives_events() {
 // These drive the watchdog's ticks directly, so real loopback traffic never
 // races a simulated clock.
 #[tokio::test]
-async fn recovery_presents_a_refused_token_once_and_resumes_with_another() {
+async fn recovery_presents_a_refused_token_less_and_less_often() {
     let (warnings, _guards) = count_warnings();
     let (realtime, listener) = loopback_realtime(Hub::Market).await;
     let requests = serve_hub(
         listener,
-        vec![
-            Reply::Status("401 Unauthorized"),
-            Reply::Status("401 Unauthorized"),
-            Reply::Status("429 Too Many Requests"),
-            Reply::Status("429 Too Many Requests"),
-            Reply::Status("503 Service Unavailable"),
-            Reply::Status("503 Service Unavailable"),
-        ],
+        std::iter::repeat_with(|| Reply::Status("401 Unauthorized"))
+            .take(9)
+            .collect(),
     );
     let mut events = realtime
         .take_event_receiver()
@@ -289,12 +284,17 @@ async fn recovery_presents_a_refused_token_once_and_resumes_with_another() {
     ));
     let mut awaiting_token = false;
 
-    for _ in 0..5 {
+    let mut attempted = Vec::new();
+    for tick in 1..=40 {
+        let before = requests.load(Ordering::Acquire);
         inner.watchdog_tick(&mut awaiting_token).await;
+        if requests.load(Ordering::Acquire) != before {
+            attempted.push(tick);
+        }
     }
-    assert_eq!(requests.load(Ordering::Acquire), 1);
-    assert_eq!(inner.generation.load(Ordering::Acquire), 1);
-    assert_eq!(warnings.count(), 1);
+    // A tick is five seconds, so the waits are 5, 10, 20, 40, 60 and 60.
+    assert_eq!(attempted, [1, 2, 4, 8, 16, 28, 40]);
+    assert_eq!(warnings.count(), attempted.len());
     // The caller is told once, and every call that needs a socket says why.
     assert_eq!(
         next_event(&mut events).await,
@@ -313,22 +313,103 @@ async fn recovery_presents_a_refused_token_once_and_resumes_with_another() {
     assert!(inner.token.is_authenticated());
     assert!(inner.reconnect_enabled.load(Ordering::Acquire));
 
-    // A validation rotation is another token, so it earns one attempt.
+    // A validation rotation is another token: it is tried on the next tick,
+    // its refusal is reported, and its waits start again from the shortest.
     rotate_token(&realtime, "rotated-token");
-    for _ in 0..5 {
+    for _ in 0..2 {
         inner.watchdog_tick(&mut awaiting_token).await;
     }
-    assert_eq!(requests.load(Ordering::Acquire), 2);
-    assert_eq!(warnings.count(), 2);
+    assert_eq!(requests.load(Ordering::Acquire), attempted.len() + 2);
     assert_eq!(
         next_event(&mut events).await,
         Some(RealtimeEvent::AuthTokenRefused)
     );
+    assert_eq!(events.queued_event_count(), 0);
+}
 
-    // Any other failure, the connection limit included, is still retried and
-    // logged on every tick.
-    install_token(&realtime, "new-login-token");
-    for _ in 0..4 {
+#[tokio::test]
+async fn recovery_reconnects_by_itself_when_the_refusal_was_temporary() {
+    let (realtime, listener) = loopback_realtime(Hub::Market).await;
+    let (end_tx, end_rx) = oneshot::channel();
+    let (_held_tx, held_rx) = oneshot::channel();
+    let requests = serve_hub(
+        listener,
+        vec![
+            Reply::Status("401 Unauthorized"),
+            Reply::HoldUntil(end_rx),
+            Reply::Status("401 Unauthorized"),
+            Reply::HoldUntil(held_rx),
+        ],
+    );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    let inner = &realtime.inner;
+    inner.reconnect_enabled.store(true, Ordering::Release);
+    install_token(&realtime, "briefly-refused-token");
+    let mut awaiting_token = false;
+
+    // Nobody logs in or calls `connect`.
+    for _ in 0..2 {
+        inner.watchdog_tick(&mut awaiting_token).await;
+    }
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::AuthTokenRefused)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::Reconnected)
+    );
+
+    // Accepting the token ended that refusal, so the next one is reported
+    // again and is retried as soon as the first was.
+    end_tx
+        .send(())
+        .unwrap_or_else(|()| panic!("fixture end signal must send"));
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::Disconnected)
+    );
+    for _ in 0..2 {
+        inner.watchdog_tick(&mut awaiting_token).await;
+    }
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::AuthTokenRefused)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::Reconnected)
+    );
+    assert_eq!(requests.load(Ordering::Acquire), 4);
+}
+
+#[tokio::test]
+async fn recovery_still_retries_every_other_failure_on_each_tick() {
+    let (warnings, _guards) = count_warnings();
+    let (realtime, listener) = loopback_realtime(Hub::Market).await;
+    let refusals = [
+        "403 Forbidden",
+        "429 Too Many Requests",
+        "503 Service Unavailable",
+    ];
+    let requests = serve_hub(
+        listener,
+        refusals
+            .iter()
+            .flat_map(|status| [Reply::Status(status), Reply::Status(status)])
+            .collect(),
+    );
+    let events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    let inner = &realtime.inner;
+    inner.reconnect_enabled.store(true, Ordering::Release);
+    install_token(&realtime, "synthetic-token");
+
+    let mut awaiting_token = false;
+    for _ in 0..6 {
         inner.watchdog_tick(&mut awaiting_token).await;
     }
     assert_eq!(requests.load(Ordering::Acquire), 6);
@@ -476,6 +557,7 @@ async fn an_explicit_connect_asks_again_and_lifts_the_refusal() {
         listener,
         vec![
             Reply::Status("401 Unauthorized"),
+            Reply::Status("401 Unauthorized"),
             Reply::Status("503 Service Unavailable"),
             Reply::HoldUntil(end_rx),
             Reply::HoldUntil(held_rx),
@@ -491,22 +573,30 @@ async fn an_explicit_connect_asks_again_and_lifts_the_refusal() {
         realtime.connect().await,
         Err(RealtimeError::AuthTokenRefused)
     ));
-    realtime.inner.watchdog_tick(&mut awaiting_token).await;
-    assert_eq!(requests.load(Ordering::Acquire), 1);
+    // Recovery tries once more, then waits out the next tick.
+    for _ in 0..2 {
+        realtime.inner.watchdog_tick(&mut awaiting_token).await;
+    }
+    assert_eq!(requests.load(Ordering::Acquire), 2);
 
-    // An answer that says nothing about the token leaves the refusal standing.
+    // `connect` does not wait. An answer that says nothing about the token
+    // leaves the refusal standing.
     assert!(matches!(
         realtime.connect().await,
         Err(RealtimeError::Transport)
     ));
-    realtime.inner.watchdog_tick(&mut awaiting_token).await;
-    assert_eq!(requests.load(Ordering::Acquire), 2);
+    assert_eq!(requests.load(Ordering::Acquire), 3);
+    assert!(matches!(
+        realtime.session(),
+        Err(RealtimeError::AuthTokenRefused)
+    ));
 
     realtime
         .connect()
         .await
         .unwrap_or_else(|error| panic!("the hub accepts the token now: {error}"));
-    // The caller had each error itself, so `Connected` is the first event.
+    // `connect` already told the caller of the refusal, so recovery did not
+    // repeat it: `Connected` is the first event.
     assert_eq!(
         next_event(&mut events).await,
         Some(RealtimeEvent::Connected)
@@ -528,5 +618,5 @@ async fn an_explicit_connect_asks_again_and_lifts_the_refusal() {
         next_event(&mut events).await,
         Some(RealtimeEvent::Reconnected)
     );
-    assert_eq!(requests.load(Ordering::Acquire), 4);
+    assert_eq!(requests.load(Ordering::Acquire), 5);
 }
