@@ -22,6 +22,8 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
 mod teardown_tests;
 
 pub use client::RealtimeClient;

@@ -42,8 +42,10 @@ they extend the earlier recordings rather than proving a complete history.
   hubs it creates. Each hub connect and reconnect takes the latest token.
 - Client: use `authenticate_with_validation` for long sessions. It
   renews the token in the background.
-- Client: after HTTP 401 the token is unusable. The client does not log in
-  again for you.
+- Client: after a REST call returns HTTP 401 the token is unusable. The
+  client does not log in again for you. A hub whose socket ends meanwhile
+  logs one warning and makes no attempt until you log in again; then it
+  reconnects by itself.
 
 Client: REST logout and realtime disconnection are separate operations.
 Await each owned hub's disconnect outcome and the REST logout outcome before
