@@ -8,10 +8,16 @@
 //! once by itself to record them. It never subscribes, because a subscribe is
 //! what takes the market stream from another session.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use data_encoding::BASE64;
-use futures_util::StreamExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 use httpmock::prelude::*;
 use projectx_client::{Client, Credentials, Endpoints, Hub, RealtimeClient, RealtimeError};
 use reqwest::{StatusCode, header};
@@ -20,7 +26,7 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_SPACING: Duration = Duration::from_millis(250);
@@ -29,7 +35,8 @@ const CONNECT_SPACING: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 struct Observation {
     accepted_connections: usize,
-    still_open: usize,
+    /// Sampled at the refusal. It says nothing about what happens afterwards.
+    open_when_refused: usize,
     answer: UpgradeAnswer,
 }
 
@@ -76,12 +83,12 @@ async fn probe_connection_limit(
     let refused = hold_until_refused(&client, &mut held, max_connections).await;
     let outcome = match refused {
         Ok(()) => {
-            let still_open = held.iter().filter(|hub| hub.is_connected()).count();
+            let open_when_refused = held.iter().filter(|hub| hub.is_connected()).count();
             raw_upgrade(&http, &endpoints, &token)
                 .await
                 .map(|answer| Observation {
                     accepted_connections: held.len(),
-                    still_open,
+                    open_when_refused,
                     answer,
                 })
         }
@@ -141,16 +148,17 @@ async fn raw_login(
         .json()
         .await
         .map_err(|error| format!("probe login did not decode: {}", error.without_url()))?;
+    let code = response.get("errorCode").and_then(Value::as_i64);
     response
         .get("token")
         .and_then(Value::as_str)
         .filter(|token| {
             !token.is_empty()
                 && response.get("success") == Some(&Value::Bool(true))
-                && response.get("errorCode").and_then(Value::as_i64) == Some(0)
+                && code == Some(0)
         })
         .map(ToOwned::to_owned)
-        .ok_or_else(|| "probe login was not accepted".to_owned())
+        .ok_or_else(|| format!("probe login was not accepted (errorCode: {code:?})"))
 }
 
 /// Sends one market-hub upgrade and records how it was answered.
@@ -202,6 +210,12 @@ fn join(base: &str, path: &str) -> Result<url::Url, String> {
 async fn records_the_connection_limit_refusal() {
     // A safety stop, not a claim about the provider's limit.
     const MAX_CONNECTIONS: usize = 32;
+    // Running every ignored test must not be enough to exceed the limit.
+    assert_eq!(
+        std::env::var("PROJECTX_EXCEED_CONNECTION_LIMIT").as_deref(),
+        Ok("true"),
+        "PROJECTX_EXCEED_CONNECTION_LIMIT must be exactly `true` to run this probe"
+    );
     let user_name = std::env::var("PROJECTX_USERNAME")
         .unwrap_or_else(|_| panic!("PROJECTX_USERNAME must be supplied deliberately"));
     let api_key = std::env::var("PROJECTX_API_KEY")
@@ -216,22 +230,51 @@ async fn records_the_connection_limit_refusal() {
     assert_eq!(observed.answer.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
-/// Accepts `limit` market hubs, then refuses `refusals` upgrades with HTTP 429.
-async fn serve_limited_hub(listener: TcpListener, limit: usize, refusals: usize) {
+/// How the fixture hub answers one connection.
+#[derive(Clone, Copy)]
+enum Reply {
+    /// Accepts it and holds it until the client closes it.
+    Hold,
+    /// Accepts it, then ends it when the next connection arrives. Ending it at
+    /// once would let the watchdog's first tick reopen it.
+    End,
+    /// Answers the upgrade with HTTP 429.
+    Refuse,
+    /// Reads the upgrade and hangs up without an answer.
+    HangUp,
+}
+
+/// Answers one connection per reply, then waits until every held one has ended.
+/// `closes` counts the connections the client closed with a close frame.
+async fn serve_hub(listener: TcpListener, replies: &'static [Reply], closes: Arc<AtomicUsize>) {
     let mut held = Vec::new();
-    for _ in 0..limit {
+    let mut ending: Option<WebSocketStream<TcpStream>> = None;
+    for reply in replies {
         let (stream, _) = listener
             .accept()
             .await
             .unwrap_or_else(|error| panic!("fixture hub must accept: {error}"));
-        held.push(tokio::spawn(serve_held_hub(stream)));
-    }
-    for _ in 0..refusals {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .unwrap_or_else(|error| panic!("fixture refusal must accept: {error}"));
-        refuse_upgrade(stream).await;
+        if let Some(mut socket) = ending.take() {
+            socket
+                .close(None)
+                .await
+                .unwrap_or_else(|error| panic!("fixture hub must close: {error}"));
+        }
+        match reply {
+            Reply::Hold => held.push(tokio::spawn(hold_hub(stream, Arc::clone(&closes)))),
+            Reply::End => ending = Some(accept_hub(stream).await),
+            Reply::Refuse => {
+                let mut stream = read_upgrade(stream).await;
+                // The echoed token must not reach the record.
+                stream
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 7\r\ncontent-length: 31\r\nconnection: close\r\n\r\nlimit for probe-synthetic-token",
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("fixture refusal must write: {error}"));
+            }
+            Reply::HangUp => drop(read_upgrade(stream).await),
+        }
     }
     for hub in held {
         hub.await
@@ -239,9 +282,7 @@ async fn serve_limited_hub(listener: TcpListener, limit: usize, refusals: usize)
     }
 }
 
-async fn serve_held_hub(stream: TcpStream) {
-    use futures_util::SinkExt as _;
-
+async fn accept_hub(stream: TcpStream) -> WebSocketStream<TcpStream> {
     let mut socket = accept_async(stream)
         .await
         .unwrap_or_else(|error| panic!("fixture hub must upgrade: {error}"));
@@ -252,15 +293,26 @@ async fn serve_held_hub(stream: TcpStream) {
         .send(Message::Text("{}\u{001e}".into()))
         .await
         .unwrap_or_else(|error| panic!("fixture handshake must send: {error}"));
+    socket
+}
+
+async fn hold_hub(stream: TcpStream, closes: Arc<AtomicUsize>) {
+    let mut socket = accept_hub(stream).await;
     while let Some(Ok(message)) = socket.next().await {
-        assert!(
-            !matches!(&message, Message::Text(text) if text.contains("\"type\":1")),
-            "the probe must never invoke anything"
-        );
+        match message {
+            Message::Close(_) => {
+                closes.fetch_add(1, Ordering::AcqRel);
+            }
+            Message::Text(text) => assert!(
+                !text.contains("\"type\":1"),
+                "the probe must never invoke anything"
+            ),
+            _ => {}
+        }
     }
 }
 
-async fn refuse_upgrade(mut stream: TcpStream) {
+async fn read_upgrade(mut stream: TcpStream) -> TcpStream {
     let mut request = Vec::new();
     let mut chunk = [0_u8; 1_024];
     while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -272,13 +324,34 @@ async fn refuse_upgrade(mut stream: TcpStream) {
         request.extend_from_slice(&chunk[..read]);
     }
     assert!(request.starts_with(b"GET /hubs/market?"));
-    // The echoed token must not reach the record.
     stream
-        .write_all(
-            b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 7\r\ncontent-length: 31\r\nconnection: close\r\n\r\nlimit for probe-synthetic-token",
-        )
+}
+
+/// Runs the probe against a fixture hub that gives `replies`. Returns what the
+/// probe reported and how many connections it had closed by then.
+async fn probe_fixture(
+    replies: &'static [Reply],
+    max_connections: usize,
+) -> (Result<Observation, String>, usize) {
+    let http = MockServer::start_async().await;
+    let (endpoints, listener) = fixture_endpoints(&http).await;
+    let close_count = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn(serve_hub(listener, replies, Arc::clone(&close_count)));
+
+    let outcome = probe_connection_limit(
+        endpoints,
+        "synthetic-user",
+        "synthetic-key",
+        max_connections,
+    )
+    .await;
+    let closed = close_count.load(Ordering::Acquire);
+
+    tokio::time::timeout(Duration::from_secs(5), server)
         .await
-        .unwrap_or_else(|error| panic!("fixture refusal must write: {error}"));
+        .unwrap_or_else(|_| panic!("every fixture connection must end"))
+        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+    (outcome, closed)
 }
 
 async fn fixture_endpoints(http: &MockServer) -> (Endpoints, TcpListener) {
@@ -306,16 +379,13 @@ async fn fixture_endpoints(http: &MockServer) -> (Endpoints, TcpListener) {
 
 #[tokio::test]
 async fn probe_records_the_refusal_and_closes_every_connection() {
-    let http = MockServer::start_async().await;
-    let (endpoints, listener) = fixture_endpoints(&http).await;
-    let server = tokio::spawn(serve_limited_hub(listener, 3, 2));
+    use Reply::{Hold, Refuse};
 
-    let observed = probe_connection_limit(endpoints, "synthetic-user", "synthetic-key", 8)
-        .await
-        .unwrap_or_else(|error| panic!("probe must record the refusal: {error}"));
+    let (outcome, closed) = probe_fixture(&[Hold, Hold, Hold, Refuse, Refuse], 8).await;
 
+    let observed = outcome.unwrap_or_else(|error| panic!("probe must record the refusal: {error}"));
     assert_eq!(observed.accepted_connections, 3);
-    assert_eq!(observed.still_open, 3);
+    assert_eq!(observed.open_when_refused, 3);
     assert_eq!(observed.answer.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(observed.answer.retry_after.as_deref(), Some("7"));
     assert!(
@@ -326,26 +396,41 @@ async fn probe_records_the_refusal_and_closes_every_connection() {
             .any(|name| name == "retry-after")
     );
     assert!(!format!("{observed:?}").contains("probe-synthetic-token"));
-    // The fixture joins only after every held connection has closed.
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .unwrap_or_else(|_| panic!("every held connection must close"))
-        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+    assert_eq!(closed, 3);
+}
+
+#[tokio::test]
+async fn probe_does_not_count_a_connection_the_provider_ended() {
+    use Reply::{End, Hold, Refuse};
+
+    let (outcome, closed) = probe_fixture(&[End, Hold, Refuse, Refuse], 8).await;
+
+    let observed = outcome.unwrap_or_else(|error| panic!("probe must record the refusal: {error}"));
+    assert_eq!(observed.accepted_connections, 2);
+    assert_eq!(observed.open_when_refused, 1);
+    assert_eq!(closed, 1);
 }
 
 #[tokio::test]
 async fn probe_stops_at_its_cap_and_closes_every_connection() {
-    let http = MockServer::start_async().await;
-    let (endpoints, listener) = fixture_endpoints(&http).await;
-    let server = tokio::spawn(serve_limited_hub(listener, 2, 0));
-
-    let outcome = probe_connection_limit(endpoints, "synthetic-user", "synthetic-key", 2).await;
+    let (outcome, closed) = probe_fixture(&[Reply::Hold, Reply::Hold], 2).await;
 
     assert!(matches!(outcome, Err(error) if error == "no refusal within 2 connections"));
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .unwrap_or_else(|_| panic!("every held connection must close"))
-        .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
+    assert_eq!(closed, 2);
+}
+
+#[tokio::test]
+async fn probe_keeps_the_token_out_of_a_failed_upgrade_error() {
+    use Reply::{HangUp, Hold, Refuse};
+
+    let (outcome, closed) = probe_fixture(&[Hold, Refuse, HangUp], 8).await;
+
+    let Err(error) = outcome else {
+        panic!("an unanswered upgrade must fail the probe");
+    };
+    assert!(error.starts_with("probe upgrade failed"), "{error}");
+    assert!(!error.contains("probe-synthetic-token"));
+    assert_eq!(closed, 1);
 }
 
 #[tokio::test]
