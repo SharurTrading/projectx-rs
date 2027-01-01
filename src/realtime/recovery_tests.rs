@@ -356,25 +356,89 @@ async fn a_token_rotated_while_its_predecessor_is_refused_is_still_tried() {
             Reply::HoldUntil(held_rx),
         ],
     );
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
     let inner = &realtime.inner;
     inner.reconnect_enabled.store(true, Ordering::Release);
     install_token(&realtime, "expiring-token");
     let mut awaiting_token = false;
 
-    tokio::join!(inner.watchdog_tick(&mut awaiting_token), async {
-        arrived_rx
-            .await
-            .unwrap_or_else(|error| panic!("the upgrade must arrive: {error}"));
-        rotate_token(&realtime, "rotated-token");
-        answer_tx
-            .send(())
-            .unwrap_or_else(|()| panic!("fixture go-ahead must send"));
-    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(inner.watchdog_tick(&mut awaiting_token), async {
+            arrived_rx
+                .await
+                .unwrap_or_else(|error| panic!("the upgrade must arrive: {error}"));
+            rotate_token(&realtime, "rotated-token");
+            answer_tx
+                .send(())
+                .unwrap_or_else(|()| panic!("fixture go-ahead must send"));
+        })
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the refused attempt must finish"));
     assert!(!realtime.is_connected());
+    // Recovery has not stopped, so the caller is not told that it has.
+    assert_eq!(events.queued_event_count(), 0);
 
     inner.watchdog_tick(&mut awaiting_token).await;
-    assert!(realtime.is_connected());
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::Reconnected)
+    );
     assert_eq!(requests.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn a_caller_can_connect_as_soon_as_it_learns_of_the_refusal() {
+    let (realtime, _listener) = loopback_realtime(Hub::Market).await;
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    let inner = &realtime.inner;
+    inner.reconnect_enabled.store(true, Ordering::Release);
+    let refused = inner
+        .begin_connect(true)
+        .unwrap_or_else(|error| panic!("recovery must claim a generation: {error}"));
+    inner
+        .publish_refused_token(refused.generation)
+        .unwrap_or_else(|error| panic!("the refusal must be published: {error}"));
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(RealtimeEvent::AuthTokenRefused)
+    );
+
+    // The refused attempt has not returned yet.
+    let explicit = inner
+        .begin_connect(false)
+        .unwrap_or_else(|error| panic!("the hub must be free to connect: {error}"));
+    drop(refused);
+    assert!(!explicit.cancellation.is_cancelled());
+    assert!(matches!(
+        inner.begin_connect(false),
+        Err(RealtimeError::AlreadyConnected)
+    ));
+}
+
+#[tokio::test]
+async fn a_refusal_is_not_reported_after_a_disconnect_has_begun() {
+    let (realtime, _listener) = loopback_realtime(Hub::Market).await;
+    let events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    let inner = &realtime.inner;
+    inner.reconnect_enabled.store(true, Ordering::Release);
+    let claim = inner
+        .begin_connect(true)
+        .unwrap_or_else(|error| panic!("recovery must claim a generation: {error}"));
+
+    let _closing = inner.begin_disconnect();
+
+    assert!(matches!(
+        inner.publish_refused_token(claim.generation),
+        Err(RealtimeError::ConnectionCancelled)
+    ));
+    assert_eq!(events.queued_event_count(), 0);
 }
 
 #[tokio::test]

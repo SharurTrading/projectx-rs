@@ -100,18 +100,20 @@ pub enum RealtimeEvent {
     /// Background recovery stopped because the hub refused the bearer token
     /// with HTTP 401.
     ///
-    /// Recovery does not present that token to this hub again. It stays
-    /// requested, and resumes when [`crate::Client::authenticate`] or a
-    /// validation rotation installs another token. If the refusal may have
-    /// been temporary, [`connect`](crate::RealtimeClient::connect) asks the
-    /// hub again with the same token. The client never edits or clears the
-    /// token because of this, and REST handling is unchanged.
+    /// Recovery stays requested, and resumes when
+    /// [`crate::Client::authenticate`] or a validation rotation installs
+    /// another token. If the refusal may have been temporary,
+    /// [`connect`](crate::RealtimeClient::connect) asks the hub again with
+    /// the same token, and recovery may use that token again once the hub
+    /// accepts it. The client never edits or clears the token because of
+    /// this, and REST handling is unchanged.
     ///
-    /// Limit how often you authenticate in response. A hub that refuses
-    /// fresh tokens as well emits this event again for each one.
+    /// The event is not repeated for the same token, so delay a login rather
+    /// than skip it, and retry one that fails. Do limit how often you log in:
+    /// a hub that refuses fresh tokens as well emits this event for each one.
     ///
-    /// The attempt opened no connection, so [`Self::Disconnected`] does not
-    /// follow. An explicit `connect` returns
+    /// The attempt opened no connection. Its generation carries only this
+    /// event, and [`Self::Disconnected`] does not follow. An explicit `connect` returns
     /// [`RealtimeError::AuthTokenRefused`](crate::RealtimeError::AuthTokenRefused)
     /// instead of emitting this event.
     AuthTokenRefused,

@@ -288,8 +288,9 @@ impl RealtimeInner {
             Err(RealtimeError::AuthTokenRefused) => {
                 *self.refused_token.lock() = Some(revision);
                 // An explicit connect returns the refusal to its caller.
-                // Background recovery has no caller to return it to.
-                if reconnecting {
+                // Background recovery has no caller to return it to. It has
+                // not stopped if another token arrived during the attempt.
+                if reconnecting && !self.has_token_to_present() {
                     self.publish_refused_token(claim.generation)?;
                 }
             }
@@ -399,9 +400,10 @@ impl RealtimeInner {
 
     // No socket existed, so the generation carries this one event and no
     // `Disconnected` follows. The lifecycle guard keeps a disconnect that has
-    // already begun from being followed by a late report.
-    fn publish_refused_token(&self, generation: u64) -> Result<(), RealtimeError> {
-        let lifecycle = self.lifecycle.lock();
+    // already begun from being followed by a late report. The attempt ends
+    // under the same guard, so a caller that reacts at once can connect.
+    pub(super) fn publish_refused_token(&self, generation: u64) -> Result<(), RealtimeError> {
+        let mut lifecycle = self.lifecycle.lock();
         let is_current = matches!(
             &*lifecycle,
             Lifecycle::Connecting {
@@ -415,7 +417,9 @@ impl RealtimeInner {
         self.event_flow.start_generation(generation)?;
         let published = self.publish(generation, RealtimeEvent::AuthTokenRefused);
         self.event_flow.finish_generation(generation);
+        *lifecycle = Lifecycle::Disconnected;
         drop(lifecycle);
+        self.lifecycle_changed.notify_waiters();
         match published? {
             PublishOutcome::Published => Ok(()),
             PublishOutcome::StaleGeneration => Err(RealtimeError::ConnectionCancelled),

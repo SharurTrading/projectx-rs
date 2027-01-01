@@ -11,15 +11,18 @@ use tokio::{sync::mpsc, time::Instant};
 use super::error::RealtimeError;
 use super::event::RealtimeEvent;
 
-/// Identity of one ready socket, scoped to its owning real-time client.
+/// Identity of one connection attempt, scoped to its owning real-time client.
+///
+/// Every event comes from an attempt whose socket became ready, except
+/// [`RealtimeEvent::AuthTokenRefused`], whose attempt the hub refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RealtimeGeneration(pub(super) u64);
 
-/// An observation attributed to the exact socket that produced it.
+/// An observation attributed to the exact connection attempt that produced it.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct RealtimeMessage {
-    /// The originating socket's identity.
+    /// The originating attempt's identity.
     pub generation: RealtimeGeneration,
     /// The observation or lifecycle boundary.
     pub event: RealtimeEvent,

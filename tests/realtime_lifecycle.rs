@@ -3149,7 +3149,7 @@ async fn recovery_stops_presenting_a_token_the_hub_refused() {
     );
     // An explicit connect asks the hub again and names the refusal.
     assert!(matches!(
-        retry_while_connecting(&realtime).await,
+        realtime.connect().await,
         Err(RealtimeError::AuthTokenRefused)
     ));
     tokio::time::timeout(Duration::from_secs(5), refused_rx.recv())
@@ -3206,20 +3206,6 @@ async fn read_request_head(mut stream: tokio::net::TcpStream) -> (tokio::net::Tc
         request.extend_from_slice(&chunk[..read]);
     }
     (stream, request)
-}
-
-/// Connects, waiting out a background attempt that has not finished yet.
-async fn retry_while_connecting(
-    realtime: &projectx_client::RealtimeClient,
-) -> Result<(), RealtimeError> {
-    loop {
-        match realtime.connect().await {
-            Err(RealtimeError::AlreadyConnected) => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            outcome => return outcome,
-        }
-    }
 }
 
 #[tokio::test]

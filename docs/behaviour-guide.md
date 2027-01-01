@@ -763,8 +763,10 @@ A short checklist from what we learned:
 14. Treat `RealtimeEvent::SessionRevoked` (the venue's `GatewayLogout`)
     as the end of the session: log in again before reconnecting, and do
     not expect the client to retry with the revoked token. Do the same on
-    `RealtimeEvent::AuthTokenRefused`, but limit how often: a hub that
-    refuses the new token too sends the event again.
+    `RealtimeEvent::AuthTokenRefused`. It is not repeated for the same
+    token, so delay a login rather than skip it, and retry one that fails.
+    Do limit how often you log in: a hub that refuses the new token too
+    sends the event again.
 15. Treat `RealtimeEvent::MarketDataReplaced` as a market-stream
     ownership decision, not a logout. The market client stays down until
     you connect it again; the user hub and REST keep working regardless.
