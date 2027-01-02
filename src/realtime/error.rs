@@ -68,6 +68,22 @@ pub enum RealtimeError {
         "the hub refused the bearer token with HTTP 401; authenticate again before reconnecting"
     )]
     AuthTokenRefused,
+    /// The hub accepted the connection and the `SignalR` handshake, then closed
+    /// straight away. The client does not know why.
+    ///
+    /// `connect` returns this only when the hub's last connection also ended
+    /// within two seconds of being ready without data from the hub. It then
+    /// waits up to two seconds for the new connection to last. The first such
+    /// close is reported as
+    /// [`RealtimeEvent::Connected`](crate::RealtimeEvent::Connected) and
+    /// [`RealtimeEvent::Disconnected`](crate::RealtimeEvent::Disconnected).
+    /// Background recovery reports the next one as
+    /// [`RealtimeEvent::ClosedAfterHandshake`](crate::RealtimeEvent::ClosedAfterHandshake),
+    /// which says what to do about it. An explicit `connect` that returns this
+    /// starts no recovery: unless recovery was already running, call `connect`
+    /// again.
+    #[error("the hub closed the real-time connection straight after the handshake")]
+    ClosedAfterHandshake,
     /// The provider revoked the session behind the current token
     /// (its `GatewayLogout` notice), so connecting with any token from
     /// that session — validation rotations included — is refused

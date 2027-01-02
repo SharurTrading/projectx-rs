@@ -67,6 +67,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::warn!("the hub refused the login");
                 client.authenticate().await?;
             }
+            RealtimeEvent::ClosedAfterHandshake => {
+                // The hub accepts connections and closes them straight away, so
+                // no account rows arrive. Recovery keeps trying. An
+                // invalid login is one known cause: a real application may log
+                // in again here, with the same limit as above.
+                tracing::warn!("the user hub cannot be used for now");
+            }
             RealtimeEvent::TransportGap => {
                 // Mark downstream state stale and start reconciliation.
                 tracing::warn!("real-time continuity lost; application recovery required");

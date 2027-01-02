@@ -334,8 +334,16 @@ This client surfaces each case distinctly:
   token is still current, `session()` and subscribe calls return the same error. The token is not
   changed, and the other hub is not affected. The event is not repeated while the hub keeps refusing
   that token, so delay a login rather than skip it, and retry one that fails. Do limit how often you
-  log in: a hub that refuses the new token too emits the event again. The User Hub answered a
-  made-up token differently: see [#166](https://github.com/SharurTrading/projectx-rs/issues/166).
+  log in: a hub that refuses the new token too emits the event again.
+- A hub can complete the handshake and then close straight away, as the User Hub did for a made-up
+  token. The first time, the caller sees `Connected` or `Reconnected` and then `Disconnected`. After
+  that a connection is announced only once it has lasted two seconds or carried data. If the hub
+  closes that one as well, recovery emits `RealtimeEvent::ClosedAfterHandshake` once and keeps
+  trying about every five seconds. An explicit `connect()` returns
+  `RealtimeError::ClosedAfterHandshake` instead, and like any failed `connect()` it starts no
+  recovery. The client does not know why the hub closes: logging in again may help, but a provider
+  fault looks the same. `session()` and subscribe calls return `RealtimeError::NotConnected`
+  meanwhile.
 
 One owner should authenticate again after a revocation: both hubs of the session report it. The same
 holds for a refused token, which each hub reports for itself.

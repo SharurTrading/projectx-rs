@@ -3192,6 +3192,112 @@ async fn recovery_slows_down_for_a_refused_token_and_resumes_with_a_new_login() 
         .unwrap_or_else(|error| panic!("fixture server must join: {error}"));
 }
 
+/// Completes the handshake of every connection and closes it at once, except
+/// for the token `accepted`, as the User Hub did for a made-up token.
+async fn serve_hub_closing_all_but(listener: TcpListener, accepted: &'static str) -> usize {
+    let mut closed = 0;
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .unwrap_or_else(|error| panic!("fixture hub must accept: {error}"));
+        let mut head = [0_u8; 1_024];
+        let read = stream
+            .peek(&mut head)
+            .await
+            .unwrap_or_else(|error| panic!("fixture request must read: {error}"));
+        let is_accepted = String::from_utf8_lossy(&head[..read]).contains(accepted);
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .unwrap_or_else(|error| panic!("fixture websocket must upgrade: {error}"));
+        complete_handshake(&mut socket).await;
+        if is_accepted {
+            answer_invocations_until_close(&mut socket).await;
+            return closed;
+        }
+        closed += 1;
+        socket
+            .send(Message::Text("{\"type\":7}\u{001e}".into()))
+            .await
+            .unwrap_or_else(|error| panic!("fixture close record must send: {error}"));
+        let _ = socket.close(None).await;
+    }
+}
+
+#[tokio::test]
+async fn a_hub_that_closes_every_connection_is_reported_once_until_one_lasts() {
+    const CLOSED: &str = "closed-synthetic-token";
+    const RENEWED: &str = "renewed-synthetic-token";
+
+    let http = MockServer::start_async().await;
+    let (login, _validate) = mock_login_and_validate(&http, CLOSED).await;
+    let (listener, address) = bind_fixture_listener().await;
+    let server = tokio::spawn(serve_hub_closing_all_but(listener, RENEWED));
+
+    let client = fixture_client(&http, address);
+    authenticate_fixture(&client).await;
+    let realtime = client.realtime(Hub::User);
+    let mut events = realtime
+        .take_event_receiver()
+        .unwrap_or_else(|| panic!("event receiver must be available once"));
+    realtime
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must connect: {error}"));
+    for expected in [
+        RealtimeEvent::Connected,
+        RealtimeEvent::Disconnected,
+        // The next watchdog tick meets the same answer.
+        RealtimeEvent::ClosedAfterHandshake,
+    ] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(8), events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{expected:?} must arrive")),
+            Some(expected)
+        );
+    }
+    assert!(matches!(
+        realtime.connect().await,
+        Err(RealtimeError::ClosedAfterHandshake)
+    ));
+    for _ in 0..3 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err(),
+            "a hub that keeps closing must not send more events"
+        );
+    }
+
+    login.delete_async().await;
+    let _renewed = mock_login_and_validate(&http, RENEWED).await;
+    authenticate_fixture(&client).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("recovery must resume with the new login")),
+        Some(RealtimeEvent::Reconnected)
+    );
+    realtime
+        .disconnect()
+        .await
+        .unwrap_or_else(|error| panic!("user hub must disconnect: {error}"));
+    // The first connection, the explicit one and four by recovery.
+    assert_eq!(
+        server
+            .await
+            .unwrap_or_else(|error| panic!("fixture server must join: {error}")),
+        6
+    );
+}
+
 /// Reads one HTTP request up to the end of its headers.
 async fn read_request_head(mut stream: tokio::net::TcpStream) -> (tokio::net::TcpStream, Vec<u8>) {
     use tokio::io::AsyncReadExt as _;
