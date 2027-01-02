@@ -8,6 +8,58 @@ SPDX-License-Identifier: MIT-0
 All notable changes will be documented here. This project follows Semantic Versioning after its
 first public release.
 
+## [Unreleased]
+
+### Added
+
+- `RealtimeEvent::AuthTokenRefused` and `RealtimeError::AuthTokenRefused` for a hub that answers
+  the WebSocket upgrade with HTTP 401, which was a generic `Transport` error. Recovery sends the
+  event once per refused token. The client does not log in by itself, so call `authenticate()`
+  when you get either one
+  ([#165](https://github.com/SharurTrading/projectx-rs/issues/165),
+  [#167](https://github.com/SharurTrading/projectx-rs/pull/167)).
+- `RealtimeEvent::ClosedAfterHandshake` and `RealtimeError::ClosedAfterHandshake` for a hub that
+  completes the handshake and closes straight away, twice in a row. The user hub answered a made-up
+  token this way, but the client does not know why a hub does it, so it is not reported as a
+  refused login
+  ([#166](https://github.com/SharurTrading/projectx-rs/issues/166),
+  [#168](https://github.com/SharurTrading/projectx-rs/pull/168)).
+- Record in the behaviour guide the market hub's connection limit as observed on 2027-01-01: a
+  sixth connection was refused with HTTP 429 and no `Retry-After`. An ignored live test,
+  `live_connection_limit`, repeats the measurement and needs its own opt-in setting
+  ([#156](https://github.com/SharurTrading/projectx-rs/issues/156),
+  [#164](https://github.com/SharurTrading/projectx-rs/pull/164)).
+
+### Changed
+
+- Recovery presents a token the hub refused with HTTP 401 again after about 5, 10, 20 and 40
+  seconds, then about every 60 seconds, instead of every five seconds. A different token is
+  presented at the next five-second check. Other failures are still retried every five seconds
+  ([#167](https://github.com/SharurTrading/projectx-rs/pull/167)).
+- After a connection ends within two seconds of being ready without data from the hub, the next one
+  is announced only once it has lasted two seconds or carried data. `connect()` can therefore take
+  up to two seconds longer, and can return `ClosedAfterHandshake` where it used to return `Ok` and
+  then disconnect. Like any other failed `connect()`, that starts no recovery
+  ([#168](https://github.com/SharurTrading/projectx-rs/pull/168)).
+- Update the locked `tokio` from 1.54.2 to 1.55.0 and `thiserror` from 2.0.21 to 2.0.24 through
+  [#162](https://github.com/SharurTrading/projectx-rs/pull/162).
+- Build with Rust 1.101.0 through [#160](https://github.com/SharurTrading/projectx-rs/pull/160), and
+  update `taiki-e/install-action` to v2.91.8 through
+  [#161](https://github.com/SharurTrading/projectx-rs/pull/161). The minimum supported Rust
+  version stays 1.95.0.
+
+### Fixed
+
+- Background recovery no longer attempts a connection, and logs a failure, every five seconds while
+  the session has no token. Each hub logs one warning, waits, and resumes after the next login. An
+  explicit `connect()` still returns `MissingAuthToken`
+  ([#159](https://github.com/SharurTrading/projectx-rs/issues/159),
+  [#163](https://github.com/SharurTrading/projectx-rs/pull/163)).
+- A hub that closes every connection straight after the handshake no longer sends `Reconnected` and
+  `Disconnected` every five seconds without end
+  ([#166](https://github.com/SharurTrading/projectx-rs/issues/166),
+  [#168](https://github.com/SharurTrading/projectx-rs/pull/168)).
+
 ## [10.0.0] - 2026-12-22
 
 ### Breaking changes
@@ -644,6 +696,7 @@ frames still report loss on either hub. No live-provider completeness guarantee 
   doctests, package verification, locked dependency policy, and full-history secret scanning; pin
   every third-party GitHub Action to an immutable commit.
 
+[Unreleased]: https://github.com/SharurTrading/projectx-rs/compare/v10.0.0...main
 [10.0.0]: https://github.com/SharurTrading/projectx-rs/compare/v9.0.0...v10.0.0
 [9.0.0]: https://github.com/SharurTrading/projectx-rs/compare/v8.1.0...v9.0.0
 [8.1.0]: https://github.com/SharurTrading/projectx-rs/compare/v8.0.0...v8.1.0
